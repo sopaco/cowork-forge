@@ -161,6 +161,7 @@ const API = {
     get: (iterationId: string): Promise<Iteration> => invoke('gui_get_iteration', { iterationId }),
     create: (request: CreateIterationRequest): Promise<Iteration> => invoke('gui_create_iteration', { request }),
     execute: (iterationId: string): Promise<void> => invoke('gui_execute_iteration', { iterationId }),
+    cancel: (): Promise<void> => invoke('gui_cancel_iteration'),
     continue: (iterationId: string): Promise<void> => invoke('gui_continue_iteration', { iterationId }),
     retry: (iterationId: string): Promise<void> => invoke('gui_retry_iteration', { iterationId }),
     delete: (iterationId: string): Promise<void> => invoke('gui_delete_iteration', { iterationId }),

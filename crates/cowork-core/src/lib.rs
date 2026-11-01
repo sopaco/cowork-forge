@@ -35,6 +35,9 @@ pub mod interaction;
 // Execution exclusivity (same-time single iteration execution)
 pub mod execution_guard;
 
+// Cooperative cancellation (plugs into ADK's InvocationContext::is_cancelled)
+pub mod cancellation;
+
 // Autonomy domain types + lifecycle state machine (Phase 0 skeleton, no business flows)
 pub mod autonomy;
 

@@ -50,10 +50,11 @@ pub async fn generate_document_summaries(
 
         let ctx_content = Content::new("user").with_text(&prompt);
         let dummy_project = crate::domain::Project::new("temp");
-        let invocation_ctx = Arc::new(SimpleInvocationContext::new(
+        let invocation_ctx = Arc::new(SimpleInvocationContext::new_ephemeral(
             &PipelineContext::new(dummy_project, iteration.clone(), iteration_dir.clone()),
             &ctx_content,
             summary_agent.clone(),
+            "summary",
         ));
 
         let stream = match summary_agent.run(invocation_ctx).await {
@@ -142,10 +143,11 @@ pub async fn generate_iteration_knowledge(
     let iteration_dir = iteration_store.iteration_path(&iteration.id)?;
     let ctx_content = Content::new("user").with_text(prompt);
     let dummy_project = crate::domain::Project::new("temp");
-    let invocation_ctx = Arc::new(SimpleInvocationContext::new(
+    let invocation_ctx = Arc::new(SimpleInvocationContext::new_ephemeral(
         &PipelineContext::new(dummy_project, iteration.clone(), iteration_dir.clone()),
         &ctx_content,
         knowledge_agent.clone(),
+        "knowledge",
     ));
 
     tracing::info!("[Executor] Running knowledge generation agent...");

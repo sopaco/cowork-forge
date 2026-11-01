@@ -8,16 +8,173 @@
 // - Sends real-time streaming output
 
 use crate::config::{get_language_instruction};
-use crate::config_definition::{global_registry, create_agent_for_stage};
+use crate::config_definition::{global_registry, create_agents_for_stage};
 use crate::interaction::{InteractiveBackend, MessageContext};
 use crate::llm::{create_llm_client, get_execution_llm};
 use crate::llm::config::load_config;
+use crate::pipeline::stage_session::StageSession;
 use crate::pipeline::{PipelineContext, StageResult, clear_goto_stage_signal, take_goto_stage_signal};
 use crate::persistence::{set_iteration_id, load_feedback_history};
-use crate::tools::set_current_agent_name;
-use adk_core::{Content, Event};
+use crate::tools::{set_current_agent_name, set_interaction_backend};
+use adk_core::{Content, Event, Session};
 use futures::StreamExt;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use walkdir::WalkDir;
+
+// ============================================================================
+// Workspace snapshot — evidence that a stage actually produced something
+// ============================================================================
+
+/// Directories that never count as agent output.
+const SNAPSHOT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".cowork",
+    ".cowork-v2",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    "coverage",
+    ".turbo",
+    ".parcel-cache",
+    ".idea",
+    ".vscode",
+    "Pods",
+];
+
+/// Upper bound on tracked files; protects against pathological workspaces.
+const SNAPSHOT_MAX_FILES: usize = 20_000;
+
+/// A cheap fingerprint of the workspace (path -> size + mtime).
+///
+/// Stages without a single artifact file (coding) can only be judged by what
+/// they left on disk. Text output alone is NOT evidence of work: the model can
+/// chat about what it "would" do, or die halfway through with a 500, and the
+/// pipeline would happily record the stage as complete.
+#[derive(Debug, Default, Clone)]
+struct WorkspaceSnapshot {
+    files: HashMap<String, (u64, u64)>,
+    truncated: bool,
+}
+
+impl WorkspaceSnapshot {
+    fn capture(root: &Path) -> Self {
+        let mut snapshot = Self::default();
+
+        if !root.exists() {
+            return snapshot;
+        }
+
+        let walker = WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_dir() {
+                    return entry
+                        .file_name()
+                        .to_str()
+                        .map(|name| !SNAPSHOT_IGNORED_DIRS.contains(&name))
+                        .unwrap_or(true);
+                }
+                true
+            });
+
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+
+            let mtime_millis = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            let relative = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            snapshot
+                .files
+                .insert(relative, (metadata.len(), mtime_millis));
+
+            if snapshot.files.len() >= SNAPSHOT_MAX_FILES {
+                snapshot.truncated = true;
+                break;
+            }
+        }
+
+        snapshot
+    }
+
+    /// Files that were created, modified, or deleted since this snapshot.
+    fn changed_paths(&self, root: &Path) -> Vec<String> {
+        let current = Self::capture(root);
+        let mut changed = Vec::new();
+
+        for (path, signature) in &current.files {
+            match self.files.get(path) {
+                Some(previous) if previous == signature => {}
+                _ => changed.push(path.clone()),
+            }
+        }
+
+        for path in self.files.keys() {
+            if !current.files.contains_key(path) {
+                changed.push(format!("{} (deleted)", path));
+            }
+        }
+
+        changed.sort();
+        changed
+    }
+}
+
+/// Build a short, model-readable summary of stream failures.
+fn summarize_stream_errors(errors: &[String]) -> String {
+    let shown: Vec<String> = errors
+        .iter()
+        .take(3)
+        .map(|e| {
+            let single_line = e.replace('\n', " ");
+            if single_line.chars().count() > 300 {
+                format!("{}…", single_line.chars().take(300).collect::<String>())
+            } else {
+                single_line
+            }
+        })
+        .collect();
+
+    let suffix = if errors.len() > shown.len() {
+        format!(" (+{} more)", errors.len() - shown.len())
+    } else {
+        String::new()
+    };
+
+    format!("{}{}", shown.join(" | "), suffix)
+}
 
 fn check_event_for_goto_stage(event: &Event) -> Option<(String, String)> {
     if event.actions.escalate {
@@ -119,6 +276,45 @@ pub async fn execute_stage_with_instruction_and_context(
     set_iteration_id(ctx.iteration.id.clone());
     clear_goto_stage_signal();
 
+    // Register the backend for the HITL tools (review_with_feedback_content,
+    // ask_user). They reach the backend through a process-wide slot, because
+    // adk-core's ToolContext offers no way to carry one down to a tool
+    // invocation. Every stage funnels through here, so registering here makes
+    // the slot valid for the whole stage — including the actor's mandatory
+    // "show the draft and collect feedback" step.
+    set_interaction_backend(interaction.clone());
+
+    // A stop requested before this stage began must not be swallowed by starting
+    // new work: the pipeline is being torn down.
+    if crate::cancellation::is_cancelled() {
+        let reason = crate::cancellation::cancellation_message();
+        interaction
+            .show_message_with_context(
+                crate::interaction::MessageLevel::Warning,
+                format!("⏹ Stage '{}' not started ({})", stage_name, reason),
+                MessageContext::new(stage_name).with_stage(stage_name),
+            )
+            .await;
+        return StageResult::Cancelled(reason);
+    }
+
+    // Bounds "stuck forever". ADK's LlmAgent polls `is_cancelled()` before each
+    // turn, between stream chunks and before tool dispatch, so an overrunning
+    // stage stops at the next safe boundary instead of needing a process kill.
+    let _watchdog = crate::cancellation::StageWatchdog::start(
+        stage_name,
+        crate::cancellation::stage_timeout_from_env(),
+    );
+
+    // One conversation per (iteration, stage). Re-executions of the same stage —
+    // critic feedback, retries, the save-artifact follow-up — continue inside it.
+    let session = StageSession::open(&ctx.iteration.id, stage_name);
+
+    // Fingerprint the workspace before the agent runs, so a stage without an
+    // artifact file can be judged by concrete evidence (changed files) rather
+    // than by "the model said something".
+    let workspace_snapshot = WorkspaceSnapshot::capture(&ctx.workspace_path);
+
     // Check for restart mode (GotoStage mechanism)
     if let Ok(Some(session_meta)) = crate::persistence::load_session_meta()
         && let Some(restart_reason) = session_meta.restart_reason
@@ -172,28 +368,64 @@ pub async fn execute_stage_with_instruction_and_context(
         };
 
         // Create agent using configuration registry
-        let agent = create_agent_for_stage(stage_name, model, ctx.iteration.id.clone())
+        let agents = create_agents_for_stage(stage_name, model, ctx.iteration.id.clone())
             .map_err(|e| format!("Failed to create agent for stage '{}': {}", stage_name, e))?;
 
-        Ok((agent, artifact_path))
+        Ok((agents, artifact_path))
     }
     .await;
 
-    let (agent, artifact_path) = match result {
+    let (agents, artifact_path) = match result {
         Ok(v) => v,
         Err(e) => return StageResult::Failed(e),
     };
+    let agent = agents.main.clone();
+    let writer = agents.writer.clone();
 
     // Get the actual agent name and map to user-friendly display name
     let internal_name = agent.name();
     let display_name = get_display_name(internal_name);
     set_current_agent_name(&display_name);
 
-    // Build prompt with context
-    let prompt = build_prompt(ctx, stage_name, feedback, extra_context);
+    // Build the prompt. Whether this run continues an existing attempt is a
+    // question about evidence, not about the transcript: a turn recorded by an
+    // attempt that never produced its artifact is not "the work already in
+    // context", and pretending it is leaves the retry without the documents it
+    // needs to do the job.
+    let continuing = match artifact_path {
+        Some(ref path) => path.exists(),
+        // Code stages have no single artifact; a prior turn is the best cheap
+        // indicator that work already exists in the workspace.
+        None => session.has_prior_turns(),
+    };
+
+    // A stage that never produced its artifact starts over: the previous turns
+    // are abandoned drafts and a critic's complaints about a file that does not
+    // exist — context that makes the retry imitate its own failure.
+    if !continuing && session.has_prior_turns() {
+        tracing::info!(
+            "[StageExecutor] Stage '{}' has no artifact yet — discarding {} failed attempt(s) instead of continuing them",
+            stage_name,
+            session.conversation_history().len()
+        );
+        session.reset_history();
+    }
+
+    let prompt = if continuing {
+        tracing::info!(
+            "[StageExecutor] Stage '{}' resuming inside its existing conversation ({})",
+            stage_name,
+            session.path().display()
+        );
+        build_continuation_prompt(ctx, stage_name, feedback, extra_context)
+    } else {
+        build_prompt(ctx, stage_name, feedback, extra_context)
+    };
 
     // Execute agent - send start notification with user-friendly name
-    let status_msg = if feedback.is_some() {
+    let status_msg = if continuing {
+        format!("Continuing {}...", stage_name.to_uppercase())
+    } else if feedback.is_some() {
         format!("Regenerating {}...", stage_name.to_uppercase())
     } else {
         format!("Generating {}...", stage_name.to_uppercase())
@@ -207,14 +439,19 @@ pub async fn execute_stage_with_instruction_and_context(
         )
         .await;
 
-    // Create initial content with the prompt
+    // Create initial content with the prompt and record the user turn before the
+    // run — this is what the ADK runtime does when it drives an agent, and it is
+    // what `LlmAgent` expects: it replaces the *last* user message in history
+    // with the current content, so that message must already be there.
     let initial_content = Content::new("user").with_text(prompt);
+    session.begin_user_turn(initial_content.clone());
 
     // Execute agent - Agent::run() takes Arc<dyn InvocationContext>
     let invocation_ctx = Arc::new(SimpleInvocationContext::new(
         ctx,
         &initial_content,
         agent.clone(),
+        session.clone(),
     ));
     let stream = match agent.run(invocation_ctx).await {
         Ok(s) => s,
@@ -240,32 +477,73 @@ pub async fn execute_stage_with_instruction_and_context(
     let mut event_count = 0u32;
     let mut text_event_count = 0u32;
     let mut tool_call_count = 0u32;
+    let mut stream_errors: Vec<String> = Vec::new();
+    let mut turns = TurnLog::default();
+    let mut leaked_marker: Option<&'static str> = None;
 
     let mut stream = std::pin::pin!(stream);
     while let Some(result) = stream.next().await {
+        // `LlmAgent` polls the same flag and stops producing events once it is
+        // set; this check is the consumer side of the same contract, so we stop
+        // reading even if a provider keeps flushing buffered chunks.
+        if crate::cancellation::is_cancelled() {
+            tracing::info!(
+                "[StageExecutor] Stage '{}' cancelled while streaming ({} chars so far)",
+                stage_name,
+                generated_text.len()
+            );
+            break;
+        }
+
         match result {
             Ok(event) => {
                 event_count += 1;
+
+                // The final chunk of a turn replays the whole turn; the deltas
+                // before it already carried that text and those tool calls.
+                let is_aggregate = is_content_aggregate(&event);
+                if !is_aggregate {
+                    tool_call_count += event.tool_calls().len() as u32;
+                }
+
                 if let Some(content) = event.content() {
                     if let Some(text) = extract_text_from_content(content) {
                         if !text.trim().is_empty() {
+                            if is_aggregate && text_event_count > 0 {
+                                tracing::debug!(
+                                    "[StageExecutor] Skipping aggregate content replay ({} chars) from '{}'",
+                                    text.len(),
+                                    event.author
+                                );
+                                continue;
+                            }
                             text_event_count += 1;
+                            if leaked_marker.is_none() {
+                                leaked_marker = leaked_tool_call_marker(&text);
+                            }
                             generated_text.push_str(&text);
+                            turns.record(&event.author, &text);
                             interaction
                                 .send_streaming(text.clone(), &display_name, false)
                                 .await;
                         }
-                    } else {
-                        tool_call_count += 1;
+                    } else if event.tool_calls().is_empty() {
                         tracing::debug!(
-                            "[StageExecutor] Event #{} has content but no text part (likely tool call)",
+                            "[StageExecutor] Event #{} has content but neither text nor tool calls",
                             event_count
                         );
                     }
                 } else if let Some(text) = extract_text_from_event(&event) {
                     if !text.trim().is_empty() {
+                        if is_aggregate && text_event_count > 0 {
+                            continue;
+                        }
                         text_event_count += 1;
+                        if leaked_marker.is_none() {
+                            leaked_marker = leaked_tool_call_marker(&text);
+                        }
                         generated_text.push_str(&text);
+                        turns.record(&event.author, &text);
                         interaction.send_streaming(text, &display_name, false).await;
                     }
                 }
@@ -303,36 +581,121 @@ pub async fn execute_stage_with_instruction_and_context(
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
+
+                // A stream-level error is fatal, not cosmetic: the model call
+                // failed or the agent aborted. Recorded so the stage can no
+                // longer be reported as "completed".
+                tracing::warn!(
+                    "[StageExecutor] Stage '{}' received stream error: {}",
+                    stage_name,
+                    err_msg
+                );
+                stream_errors.push(err_msg);
             }
         }
     }
 
-    // Send completion notification
-    if generated_text.is_empty() {
-        // Check if the agent saved the artifact via a tool call (e.g., save_idea)
-        // even though it didn't produce any text output in the stream
-        if let Some(ref path) = artifact_path {
-            if path.exists()
-                && let Ok(content) = std::fs::read_to_string(path)
-                && !content.trim().is_empty()
-            {
+    // ========================================================================
+    // Cancellation
+    //
+    // Stop before judging the result: a cancelled run has not failed, it simply
+    // did not finish. Returning `Success` here would be the "fake success" bug in
+    // a different costume; returning `Failed` would trigger the retry loop and
+    // immediately cancel again.
+    // ========================================================================
+    if crate::cancellation::is_cancelled() {
+        let reason = crate::cancellation::cancellation_message();
+
+        // Keep the partial answer in the transcript, otherwise the next attempt
+        // opens with the same user prompt and no assistant turn — which is
+        // exactly the state `begin_user_turn` has to repair.
+        if generated_text.trim().is_empty() {
+            session.record_activity("run stopped before producing output");
+        } else {
+            record_turns(&session, &turns, &generated_text);
+        }
+
+        interaction
+            .show_message_with_context(
+                crate::interaction::MessageLevel::Warning,
+                format!("⏹ Stage '{}' stopped ({})", stage_name, reason),
+                MessageContext::new(&display_name).with_stage(stage_name),
+            )
+            .await;
+
+        return StageResult::Cancelled(reason);
+    }
+
+    // The assistant's turn belongs in the conversation: this is what turns the
+    // next run (follow-up, critic revision, retry) into a continuation instead
+    // of a cold start.
+    record_turns(&session, &turns, &generated_text);
+
+    // A control token in the prose means the model *did* try to call a tool but
+    // the endpoint delivered the call as text, so nothing executed. Logged here,
+    // surfaced to the user only if the stage ends without its artifact — a stray
+    // token in earlier narration is not worth an alarm when the save worked.
+    if let Some(marker) = leaked_marker {
+        tracing::warn!(
+            "[StageExecutor] Stage '{}' received tool-call markup '{}' as text — a call may have been dropped by the provider",
+            stage_name,
+            marker
+        );
+    }
+
+    // ========================================================================
+    // Stage completion decision
+    //
+    // Evidence on disk beats text output. A stage counts as completed only when
+    // it produced something verifiable: a validated artifact for document
+    // stages, changed files in the workspace for code stages. Text output and
+    // tool calls are not evidence — the model can describe work it never did,
+    // and a mid-stream failure must not be recorded as success.
+    // ========================================================================
+
+    let stream_failed = !stream_errors.is_empty();
+
+    match artifact_path {
+        // ---------------- Document stages: one artifact file ----------------
+        Some(ref path) => {
+            let saved_content = path
+                .exists()
+                .then(|| std::fs::read_to_string(path).ok())
+                .flatten()
+                .filter(|c| !c.trim().is_empty());
+
+            if let Some(content) = saved_content {
                 if let Err(e) = validate_artifact_content(stage_name, &content) {
                     return StageResult::Failed(e);
                 }
+
+                if stream_failed {
+                    // The artifact passed structural validation, so the deliverable
+                    // exists. Surface the stream failure but do not throw away work.
+                    tracing::warn!(
+                        "[StageExecutor] Stage '{}' saved its artifact but the stream reported errors: {}. Artifact is the source of truth.",
+                        stage_name,
+                        summarize_stream_errors(&stream_errors)
+                    );
+                }
+
                 tracing::info!(
-                    "[StageExecutor] Agent produced no text in stream, but artifact was saved via tool call ({:?}, {} chars)",
-                    path, content.len()
+                    "[StageExecutor] Artifact saved via tool call ({:?}, {} chars)",
+                    path,
+                    content.len()
                 );
+
                 if let Some(feedback_msg) = check_pending_critic_feedback(stage_name) {
                     interaction
                         .show_message_with_context(
                             crate::interaction::MessageLevel::Warning,
-                            format!("🔄 Critic found issues, triggering revision..."),
+                            "🔄 Critic found issues, triggering revision...".to_string(),
                             MessageContext::new(&display_name).with_stage(stage_name),
                         )
                         .await;
                     return StageResult::NeedsRevision(feedback_msg);
                 }
+
                 interaction
                     .show_message_with_context(
                         crate::interaction::MessageLevel::Success,
@@ -340,94 +703,139 @@ pub async fn execute_stage_with_instruction_and_context(
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
+
                 return StageResult::Success(Some(path.to_string_lossy().to_string()));
             }
-        } else {
-            if let Some(feedback_msg) = check_pending_critic_feedback(stage_name) {
+
+            // No artifact on disk.
+            if stream_failed {
+                let summary = summarize_stream_errors(&stream_errors);
                 interaction
                     .show_message_with_context(
-                        crate::interaction::MessageLevel::Warning,
-                        format!("🔄 Critic found issues, triggering revision..."),
+                        crate::interaction::MessageLevel::Error,
+                        format!("❌ Stage '{}' failed before saving its artifact: {}", stage_name, summary),
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
-                return StageResult::NeedsRevision(feedback_msg);
+                return StageResult::Failed(format!(
+                    "Stage '{}' aborted with a stream error before saving its artifact: {}",
+                    stage_name, summary
+                ));
             }
-            tracing::info!(
-                "[StageExecutor] Stage '{}' has no artifact file, treating empty output as acceptable",
-                stage_name
-            );
-            return StageResult::Success(None);
-        }
 
-        tracing::warn!(
-            "[StageExecutor] Agent produced no text output and no artifact was saved. total_events={}, text_events={}, tool_calls={}. \
-             The LLM likely only made tool calls without generating any text content or saving artifacts.",
-            event_count, text_event_count, tool_call_count
-        );
-        return StageResult::Failed(format!(
-            "Agent produced no text output and no artifact was saved ({} events, {} tool calls)",
-            event_count, tool_call_count
-        ));
-    }
-
-    // Show summary of what was generated
-    let summary_msg = format!("✓ Completed ({} chars generated)", generated_text.len());
-
-    interaction
-        .show_message_with_context(
-            crate::interaction::MessageLevel::Success,
-            summary_msg,
-            MessageContext::new(&display_name).with_stage(stage_name),
-        )
-        .await;
-
-    // Stages without a single artifact file (e.g., coding) are considered successful
-    // once they produce text output
-    let artifact_path = match artifact_path {
-        Some(p) => p,
-        None => {
-            if let Some(feedback_msg) = check_pending_critic_feedback(stage_name) {
-                interaction
-                    .show_message_with_context(
-                        crate::interaction::MessageLevel::Warning,
-                        format!("🔄 Critic found issues, triggering revision..."),
-                        MessageContext::new(&display_name).with_stage(stage_name),
-                    )
-                    .await;
-                return StageResult::NeedsRevision(feedback_msg);
+            if generated_text.is_empty() {
+                tracing::warn!(
+                    "[StageExecutor] Agent produced no text output and no artifact was saved. total_events={}, text_events={}, tool_calls={}.",
+                    event_count, text_event_count, tool_call_count
+                );
+                return StageResult::Failed(format!(
+                    "Agent produced no text output and no artifact was saved ({} events, {} tool calls)",
+                    event_count, tool_call_count
+                ));
             }
-            tracing::info!(
-                "[StageExecutor] Stage '{}' has no artifact file, text output is sufficient",
-                stage_name
-            );
-            return StageResult::Success(None);
-        }
-    };
 
-    if artifact_path.exists()
-        && let Ok(content) = std::fs::read_to_string(&artifact_path)
-        && !content.trim().is_empty()
-    {
-        if let Err(e) = validate_artifact_content(stage_name, &content) {
-            return StageResult::Failed(e);
-        }
-        if let Some(feedback_msg) = check_pending_critic_feedback(stage_name) {
+            // Text output exists but the save tool was never called — fall through
+            // to the follow-up prompt below.
             interaction
                 .show_message_with_context(
-                    crate::interaction::MessageLevel::Warning,
-                    format!("🔄 Critic found issues, triggering revision..."),
+                    crate::interaction::MessageLevel::Success,
+                    format!("✓ Completed ({} chars generated)", generated_text.len()),
                     MessageContext::new(&display_name).with_stage(stage_name),
                 )
                 .await;
-            return StageResult::NeedsRevision(feedback_msg);
         }
-        tracing::info!(
-            "[StageExecutor] Artifact saved via tool call ({:?}, {} chars)",
-            artifact_path, content.len()
-        );
-        return StageResult::Success(Some(artifact_path.to_string_lossy().to_string()));
+
+        // ---------------- Code stages: the workspace is the deliverable ------
+        None => {
+            let changed = workspace_snapshot.changed_paths(&ctx.workspace_path);
+
+            if stream_failed {
+                let summary = summarize_stream_errors(&stream_errors);
+                interaction
+                    .show_message_with_context(
+                        crate::interaction::MessageLevel::Error,
+                        format!(
+                            "❌ Stage '{}' aborted with a stream error. {} file(s) touched, work may be incomplete: {}",
+                            stage_name,
+                            changed.len(),
+                            summary
+                        ),
+                        MessageContext::new(&display_name).with_stage(stage_name),
+                    )
+                    .await;
+                return StageResult::Failed(format!(
+                    "Stage '{}' aborted with a stream error: {}. {} file(s) were touched but the work is unverified.",
+                    stage_name,
+                    summary,
+                    changed.len()
+                ));
+            }
+
+            if changed.is_empty() {
+                tracing::warn!(
+                    "[StageExecutor] Code stage '{}' produced no file changes. total_events={}, text_events={}, tool_calls={}.",
+                    stage_name, event_count, text_event_count, tool_call_count
+                );
+                interaction
+                    .show_message_with_context(
+                        crate::interaction::MessageLevel::Error,
+                        format!(
+                            "❌ Stage '{}' finished without creating or modifying any file in the workspace.",
+                            stage_name
+                        ),
+                        MessageContext::new(&display_name).with_stage(stage_name),
+                    )
+                    .await;
+                return StageResult::Failed(format!(
+                    "Stage '{}' produced no file changes in the workspace ({} events, {} tool calls). \
+                     The agent must actually create or modify files, not just describe the work.",
+                    stage_name, event_count, tool_call_count
+                ));
+            }
+
+            tracing::info!(
+                "[StageExecutor] Code stage '{}' changed {} file(s): {:?}",
+                stage_name,
+                changed.len(),
+                changed.iter().take(10).collect::<Vec<_>>()
+            );
+
+            // Code stages often end with nothing but tool calls. Record what was
+            // actually touched so the next turn (critic revision) knows the work
+            // exists instead of reading an unanswered user prompt.
+            if generated_text.trim().is_empty() {
+                session.record_activity(&format!(
+                    "modified {} file(s): {}",
+                    changed.len(),
+                    changed.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+
+            if let Some(feedback_msg) = check_pending_critic_feedback(stage_name) {
+                interaction
+                    .show_message_with_context(
+                        crate::interaction::MessageLevel::Warning,
+                        "🔄 Critic found issues, triggering revision...".to_string(),
+                        MessageContext::new(&display_name).with_stage(stage_name),
+                    )
+                    .await;
+                return StageResult::NeedsRevision(feedback_msg);
+            }
+
+            interaction
+                .show_message_with_context(
+                    crate::interaction::MessageLevel::Success,
+                    format!("✓ Completed ({} file(s) changed in workspace)", changed.len()),
+                    MessageContext::new(&display_name).with_stage(stage_name),
+                )
+                .await;
+
+            return StageResult::Success(None);
+        }
     }
+
+    // Reaching here means: document stage, text generated, artifact not saved yet.
+    let artifact_path = artifact_path.expect("document stage always has an artifact path");
 
     // Agent produced text output but didn't call the save tool.
     // Send a follow-up message to the same agent to save the artifact.
@@ -445,22 +853,38 @@ pub async fn execute_stage_with_instruction_and_context(
 
     // Build follow-up prompt
     let save_tool_name = get_save_tool_name(stage_name);
-    let followup_prompt = format!(
+    let mut followup_prompt = format!(
         "CRITICAL: You completed the {} stage but did NOT call the {} tool to save your artifact. \
          Your work will be LOST unless you call {} now. \
          Call {}(content=<your complete {} document in markdown>) IMMEDIATELY. \
          Do NOT output any more text — just call the save tool with your complete document content.",
         stage_name, save_tool_name, save_tool_name, save_tool_name, stage_name
     );
+    if let Some(marker) = leaked_marker {
+        followup_prompt.push_str(&format!(
+            "\n\nNOTE: your previous answer contained the raw tool-call token '{}' as text, so the \
+             call was never executed. Emit a real function call this time, not markup in your reply.",
+            marker
+        ));
+    }
 
     let followup_content = Content::new("user").with_text(followup_prompt);
+    // Same conversation: the agent must see the answer it just produced in order
+    // to turn it into a `save_*` call. A fresh session made this turn a cold
+    // start, so the model had to regenerate the document from scratch.
+    //
+    // The turn goes to `writer` (the actor), not to `main`. For an actor-critic
+    // stage `main` is the loop, so the follow-up would run the critic again on an
+    // artifact that still does not exist.
+    session.begin_user_turn(followup_content.clone());
     let followup_ctx = Arc::new(SimpleInvocationContext::new(
         ctx,
         &followup_content,
-        agent.clone(),
+        writer.clone(),
+        session.clone(),
     ));
 
-    let followup_stream = match agent.run(followup_ctx).await {
+    let followup_stream = match writer.run(followup_ctx).await {
         Ok(s) => s,
         Err(e) => {
             let err_msg = format!("{}", e);
@@ -483,14 +907,32 @@ pub async fn execute_stage_with_instruction_and_context(
         }
     };
 
+    let mut followup_text = String::new();
+    let mut followup_turns = TurnLog::default();
+    let mut followup_leak: Option<&'static str> = None;
     let mut followup_stream = std::pin::pin!(followup_stream);
     while let Some(result) = followup_stream.next().await {
+        if crate::cancellation::is_cancelled() {
+            tracing::info!("[StageExecutor] Follow-up for '{}' cancelled", stage_name);
+            break;
+        }
+
         match result {
             Ok(event) => {
                 if let Some(content) = event.content()
                     && let Some(text) = extract_text_from_content(content)
                     && !text.trim().is_empty()
                 {
+                    // Same aggregate rule as the main run: the final chunk of the
+                    // turn replays everything already streamed.
+                    if is_content_aggregate(&event) && !followup_text.is_empty() {
+                        continue;
+                    }
+                    if followup_leak.is_none() {
+                        followup_leak = leaked_tool_call_marker(&text);
+                    }
+                    followup_text.push_str(&text);
+                    followup_turns.record(&event.author, &text);
                     interaction.send_streaming(text, &display_name, false).await;
                 }
                 if let Some((target_stage, reason)) = check_event_for_goto_stage(&event) {
@@ -521,6 +963,21 @@ pub async fn execute_stage_with_instruction_and_context(
                 tracing::debug!("[StageExecutor] Follow-up stream error: {}", e);
             }
         }
+    }
+
+    // Keep the follow-up answer in the transcript as well.
+    record_turns(&session, &followup_turns, &followup_text);
+
+    if crate::cancellation::is_cancelled() {
+        let reason = crate::cancellation::cancellation_message();
+        interaction
+            .show_message_with_context(
+                crate::interaction::MessageLevel::Warning,
+                format!("⏹ Stage '{}' stopped during save follow-up ({})", stage_name, reason),
+                MessageContext::new(&display_name).with_stage(stage_name),
+            )
+            .await;
+        return StageResult::Cancelled(reason);
     }
 
     // Check artifact again after follow-up
@@ -559,9 +1016,47 @@ pub async fn execute_stage_with_instruction_and_context(
         "[StageExecutor] Agent still did not save artifact after follow-up. Artifact path: {:?}",
         artifact_path
     );
+
+    // Last resort: the document may exist in the transcript even though the save
+    // tool was never called — some endpoints stall while streaming the arguments
+    // of a very long tool call, leaving the model's text behind but no file.
+    if let Some(recovered) = recover_artifact_from_turns(&turns, &followup_turns)
+        && validate_artifact_content(stage_name, &recovered).is_ok()
+    {
+        if let Err(e) = write_artifact(&artifact_path, &recovered) {
+            tracing::warn!("[StageExecutor] Failed to write recovered artifact: {}", e);
+        } else {
+            tracing::info!(
+                "[StageExecutor] Recovered artifact from the model's text ({} chars) — the save tool was never called",
+                recovered.len()
+            );
+            interaction
+                .show_message_with_context(
+                    crate::interaction::MessageLevel::Warning,
+                    format!(
+                        "⚠️ {} tool was never called; the document was recovered from the model's own output ({} chars)",
+                        save_tool_name,
+                        recovered.len()
+                    ),
+                    MessageContext::new(&display_name).with_stage(stage_name),
+                )
+                .await;
+            return StageResult::Success(Some(artifact_path.to_string_lossy().to_string()));
+        }
+    }
+
+    let leak_hint = match followup_leak.or(leaked_marker) {
+        Some(marker) => format!(
+            " The model emitted tool-call markup '{}' as text on at least one attempt, \
+             which means the endpoint delivered its tool call as plain content instead of \
+             executing it — check that the configured model/endpoint supports native tool calling.",
+            marker
+        ),
+        None => String::new(),
+    };
     StageResult::Failed(format!(
-        "Agent completed but did not save artifact via {} tool",
-        save_tool_name
+        "Agent completed but did not save artifact via {} tool.{}",
+        save_tool_name, leak_hint
     ))
 }
 
@@ -945,6 +1440,85 @@ fn build_prompt(
     prompt
 }
 
+/// Build the prompt for a turn that continues an existing conversation.
+///
+/// Re-injecting the iteration goal and every upstream artifact made sense when
+/// each run started from an empty session — it was the only way the agent could
+/// see the PRD. Now that the transcript survives, re-injecting duplicates what
+/// is already in context: the previous prompt in this same conversation already
+/// contains those documents, so a revision would pay for them twice and the
+/// model would see the goal stated twice with slightly different wording.
+///
+/// So a continuation turn carries only the delta (feedback / new context) plus
+/// the reminder that the artifact must be saved again.
+fn build_continuation_prompt(
+    ctx: &PipelineContext,
+    stage_name: &str,
+    feedback: Option<&str>,
+    extra_context: Option<&str>,
+) -> String {
+    let mut prompt = format!(
+        "You are continuing the {} stage of iteration #{} - '{}'.\n\
+         This conversation already contains the iteration goal, the documents you were \
+         given and the work you produced. Do NOT re-read those documents and do NOT \
+         restate them — work from what is already in context.\n\n",
+        stage_name, ctx.iteration.number, ctx.iteration.title
+    );
+
+    match feedback {
+        Some(text) => {
+            prompt.push_str("═══════════════════════════════════════════════════════════════\n");
+            prompt.push_str("REVIEW FEEDBACK ON YOUR PREVIOUS WORK\n");
+            prompt.push_str("═══════════════════════════════════════════════════════════════\n");
+            prompt.push_str(text);
+            prompt.push_str("\n═══════════════════════════════════════════════════════════════\n\n");
+            prompt.push_str(
+                "Address every point above. Keep what already works and change only what \
+                 the feedback requires.\n\n",
+            );
+        }
+        None => {
+            // Neither feedback nor new context: the run was resumed (after a stop,
+            // a provider failure, or a retry). The previous turn may have finished
+            // the work or died halfway, and this prompt cannot tell which — so it
+            // asks for the cheap check instead of asserting "you were interrupted".
+            prompt.push_str(
+                "Resume the stage. If the work in this conversation is already complete, \
+                 verify it against the files on disk and save it again; otherwise finish \
+                 what is still missing.\n\n",
+            );
+        }
+    }
+
+    // Ground truth beats memory: a resumed conversation can outlive the artifact it
+    // describes (stage re-run, artifact edited or deleted in between).
+    prompt.push_str(&format!(
+        "Ground truth is the file system: artifacts live in \
+         .cowork-v2/iterations/{}/artifacts/, the code lives in {}. If this conversation \
+         and a file disagree, the file wins — re-read it.\n\n",
+        ctx.iteration.id,
+        ctx.workspace_path.display()
+    ));
+
+    prompt.push_str(&format!(
+        "IMPORTANT: when you are done you MUST call {} with the complete, updated \
+         content — otherwise your revision is lost.\n\n",
+        get_save_tool_name(stage_name)
+    ));
+
+    if let Some(extra) = extra_context {
+        prompt.push_str("\n═══════════════════════════════════════════════════════════════\n");
+        prompt.push_str("📋 ADDITIONAL CONTEXT\n");
+        prompt.push_str("═══════════════════════════════════════════════════════════════\n");
+        prompt.push_str(extra);
+        prompt.push_str("\n═══════════════════════════════════════════════════════════════\n");
+    }
+
+    prompt.push_str(&format!("\n{}\n", get_language_instruction()));
+
+    prompt
+}
+
 /// Simple InvocationContext implementation
 pub struct SimpleInvocationContext {
     invocation_id: String,
@@ -956,20 +1530,51 @@ pub struct SimpleInvocationContext {
     user_content: Content,
     agent: Arc<dyn adk_core::Agent>,
     memory: Option<Arc<dyn adk_core::Memory>>,
-    session: Box<dyn adk_core::Session>,
+    session: Arc<StageSession>,
     run_config: adk_core::RunConfig,
     ended: std::sync::atomic::AtomicBool,
     artifacts: Option<Arc<dyn adk_core::Artifacts>>,
 }
 
 impl SimpleInvocationContext {
-    pub fn new(ctx: &PipelineContext, content: &Content, agent: Arc<dyn adk_core::Agent>) -> Self {
+    /// Build a context for an agent that runs outside the stage pipeline.
+    ///
+    /// Research / knowledge-generation agents are one-shot: they get a scratch
+    /// session that is never persisted, so they do not litter
+    /// `iterations/<id>/sessions/` with single-turn transcripts.
+    pub fn new_ephemeral(
+        ctx: &PipelineContext,
+        content: &Content,
+        agent: Arc<dyn adk_core::Agent>,
+        label: &str,
+    ) -> Self {
+        // A stop aimed at a pipeline run that already ended must not make the
+        // next independent run (PM chat, knowledge regeneration) abort on its
+        // very first cancellation check.
+        crate::cancellation::clear_stale_cancel_if_idle();
+        let session = StageSession::in_memory(&ctx.iteration.id, label);
+        Self::new(ctx, content, agent, session)
+    }
+
+    /// Build a context bound to `session`.
+    ///
+    /// The session is shared (`Arc`) with the caller rather than created here:
+    /// the executor must be able to append the assistant turn *after* the run,
+    /// and must reuse the same conversation for the follow-up turn and for a
+    /// critic-driven retry. Constructing a fresh session per invocation is what
+    /// previously produced a transcript of prompt-after-prompt with no answers.
+    pub fn new(
+        ctx: &PipelineContext,
+        content: &Content,
+        agent: Arc<dyn adk_core::Agent>,
+        session: Arc<StageSession>,
+    ) -> Self {
         Self {
             invocation_id: uuid::Uuid::new_v4().to_string(),
             agent_name: agent.name().to_string(),
             user_id: "default_user".to_string(),
             app_name: "cowork_forge".to_string(),
-            session_id: ctx.iteration.id.clone(),
+            session_id: session.id().to_string(),
             branch: "main".to_string(),
             user_content: content.clone(),
             agent,
@@ -978,7 +1583,7 @@ impl SimpleInvocationContext {
             // InvocationContext so that framework callbacks, plugins, or future
             // agents that rely on ctx.memory() / ctx.artifacts() work correctly.
             memory: Some(Arc::new(SimpleMemory::new(&ctx.iteration.id))),
-            session: Box::new(SimpleSession::new(&ctx.iteration.id, content.clone())),
+            session,
             run_config: adk_core::RunConfig {
                 streaming_mode: adk_core::StreamingMode::SSE,
                 ..adk_core::RunConfig::default()
@@ -1002,11 +1607,9 @@ impl Clone for SimpleInvocationContext {
             user_content: self.user_content.clone(),
             agent: self.agent.clone(),
             memory: self.memory.clone(),
-            // session can't be cloned, create a new one
-            session: Box::new(SimpleSession::new(
-                &self.session_id,
-                self.user_content.clone(),
-            )),
+            // Shared, not re-created: a cloned context must observe the same
+            // conversation as its origin (workflow agents clone contexts).
+            session: self.session.clone(),
             run_config: self.run_config.clone(),
             ended: std::sync::atomic::AtomicBool::new(
                 self.ended.load(std::sync::atomic::Ordering::SeqCst),
@@ -1041,6 +1644,16 @@ impl adk_core::InvocationContext for SimpleInvocationContext {
 
     fn ended(&self) -> bool {
         self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Drives ADK's cooperative cancellation.
+    ///
+    /// `LlmAgent` polls this before each turn, between stream chunks and before
+    /// dispatching tools; workflow wrappers (`LoopAgent`) forward to this
+    /// context. Returning the real flag is what makes a stop request or the
+    /// stage watchdog actually end the run instead of waiting for the model.
+    fn is_cancelled(&self) -> bool {
+        crate::cancellation::is_cancelled()
     }
 }
 
@@ -1085,156 +1698,6 @@ impl adk_core::ReadonlyContext for SimpleInvocationContext {
 }
 
 
-
-/// Simple Session implementation that persists conversation history to disk.
-///
-/// History is stored as newline-delimited JSON in
-/// `.cowork-v2/iterations/{session_id}/session_history.jsonl` so that retries,
-/// actor-critic loops, and feedback revisions can see prior turns instead of
-/// starting from scratch.
-///
-/// Truncation: to prevent unbounded context growth across many retries /
-/// feedback revisions, `conversation_history()` applies a sliding window of
-/// `MAX_HISTORY_MESSAGES` messages (keeping the most recent ones, plus the
-/// initial user prompt for context). Persistence is untouched; truncation is
-/// only applied to the view returned to the LLM.
-struct SimpleSession {
-    session_id: String,
-    app_name: String,
-    user_id: String,
-    simple_state: SimpleState,
-    messages: std::sync::Mutex<Vec<Content>>,
-    history_path: std::path::PathBuf,
-}
-
-/// Maximum number of messages returned by `conversation_history()`.
-///
-/// This is a sliding-window cap: when the in-memory history exceeds this many
-/// messages, only the most recent `MAX_HISTORY_MESSAGES` are returned to the
-/// LLM (the very first user prompt is also preserved so the agent never loses
-/// the original task context). The full history continues to be persisted to
-/// disk for debugging/audit.
-const MAX_HISTORY_MESSAGES: usize = 60;
-
-impl SimpleSession {
-    fn new(session_id: &str, initial_message: Content) -> Self {
-        let history_path = crate::persistence::get_cowork_dir()
-            .map(|dir| dir.join("iterations").join(session_id).join("session_history.jsonl"))
-            .unwrap_or_else(|_| {
-                std::path::PathBuf::from(".cowork-v2")
-                    .join("iterations")
-                    .join(session_id)
-                    .join("session_history.jsonl")
-            });
-
-        // Ensure parent directory exists and load any prior history.
-        let mut messages = Vec::new();
-        if let Some(parent) = history_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if history_path.exists()
-            && let Ok(contents) = std::fs::read_to_string(&history_path)
-        {
-            for line in contents.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(content) = serde_json::from_str::<Content>(line) {
-                    messages.push(content);
-                }
-            }
-        }
-
-        // Persist the current prompt so subsequent agent invocations (within
-        // the same stage run, or across retries / actor-critic iterations that
-        // reuse this session) can see the original user turn. Without this,
-        // a fresh agent run would only see prior assistant responses and lose
-        // the user's original instruction.
-        if let Err(e) = Self::append_message_to_file(&history_path, &initial_message) {
-            tracing::warn!("Failed to persist initial prompt to session history: {}", e);
-        }
-        messages.push(initial_message);
-
-        Self {
-            session_id: session_id.to_string(),
-            app_name: "cowork_forge".to_string(),
-            user_id: "default_user".to_string(),
-            simple_state: SimpleState::new(),
-            messages: std::sync::Mutex::new(messages),
-            history_path,
-        }
-    }
-
-    fn append_message_to_file(
-        path: &std::path::PathBuf,
-        content: &Content,
-    ) -> anyhow::Result<()> {
-        let line = serde_json::to_string(content)?;
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        writeln!(file, "{}", line)?;
-        Ok(())
-    }
-
-    /// Apply a sliding-window truncation so the LLM context stays bounded.
-    ///
-    /// Returns the full message list when it is small enough; otherwise
-    /// returns the first message (the original user prompt, to preserve the
-    /// task framing) followed by the most recent `MAX_HISTORY_MESSAGES - 1`
-    /// messages.
-    fn truncate_for_view(messages: &[Content]) -> Vec<Content> {
-        if messages.len() <= MAX_HISTORY_MESSAGES {
-            return messages.to_vec();
-        }
-        let mut view = Vec::with_capacity(MAX_HISTORY_MESSAGES);
-        // Always keep the very first user prompt for task context.
-        view.push(messages[0].clone());
-        let tail_start = messages.len().saturating_sub(MAX_HISTORY_MESSAGES - 1);
-        view.extend_from_slice(&messages[tail_start..]);
-        tracing::debug!(
-            "SimpleSession: truncated history from {} to {} messages (cap={})",
-            messages.len(), view.len(), MAX_HISTORY_MESSAGES
-        );
-        view
-    }
-}
-
-impl adk_core::Session for SimpleSession {
-    fn id(&self) -> &str {
-        &self.session_id
-    }
-
-    fn app_name(&self) -> &str {
-        &self.app_name
-    }
-
-    fn user_id(&self) -> &str {
-        &self.user_id
-    }
-
-    fn state(&self) -> &dyn adk_core::State {
-        &self.simple_state
-    }
-
-    fn conversation_history(&self) -> Vec<Content> {
-        self.messages
-            .lock()
-            .map(|m| Self::truncate_for_view(&m))
-            .unwrap_or_default()
-    }
-
-    fn append_to_history(&self, content: Content) {
-        if let Ok(mut messages) = self.messages.lock() {
-            messages.push(content.clone());
-        }
-        if let Err(e) = Self::append_message_to_file(&self.history_path, &content) {
-            tracing::warn!("Failed to persist session history: {}", e);
-        }
-    }
-}
 
 /// Minimal in-memory + file-backed artifact store for the InvocationContext.
 ///
@@ -1454,32 +1917,6 @@ impl adk_core::Memory for SimpleMemory {
     }
 }
 
-/// Simple State implementation for Session
-struct SimpleState {
-    data: std::collections::HashMap<String, serde_json::Value>,
-}
-
-impl SimpleState {
-    fn new() -> Self {
-        Self {
-            data: std::collections::HashMap::new(),
-        }
-    }
-}
-
-impl adk_core::State for SimpleState {
-    fn get(&self, key: &str) -> Option<serde_json::Value> {
-        self.data.get(key).cloned()
-    }
-
-    fn set(&mut self, key: String, value: serde_json::Value) {
-        self.data.insert(key, value);
-    }
-
-    fn all(&self) -> std::collections::HashMap<String, serde_json::Value> {
-        self.data.clone()
-    }
-}
 
 /// Helper to extract text from Content object
 pub fn extract_text_from_content(content: &Content) -> Option<String> {
@@ -1490,6 +1927,163 @@ pub fn extract_text_from_content(content: &Content) -> Option<String> {
         }
     }
     if text.is_empty() { None } else { Some(text) }
+}
+
+/// Text produced by each agent in one stage run.
+///
+/// A stage can be a whole workflow — PRD is `LoopAgent[prd_actor, prd_critic]` —
+/// and the two voices must not be merged into one transcript entry: the actor
+/// would read the critic's verdict as something it said itself, and the critic's
+/// complaints would read back as the actor's own conclusions.
+#[derive(Default)]
+struct TurnLog {
+    /// `(author, text)`, in the order each author first produced text.
+    entries: Vec<(String, String)>,
+}
+
+impl TurnLog {
+    fn record(&mut self, author: &str, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let author = if author.trim().is_empty() { "assistant" } else { author };
+
+        // Deltas of the same turn arrive back to back: appending to the last
+        // entry keeps the message boundaries intact without merging separate
+        // turns of the same agent.
+        if let Some((last_author, last_text)) = self.entries.last_mut()
+            && last_author == author
+        {
+            last_text.push_str(text);
+            return;
+        }
+        self.entries.push((author.to_string(), text.to_string()));
+    }
+
+    /// True when more than one agent contributed, i.e. the transcript needs
+    /// author labels to be readable.
+    fn is_multi_author(&self) -> bool {
+        self.entries.len() > 1
+    }
+}
+
+/// Persist one transcript entry per agent, with leaked tool-call markup removed.
+fn record_turns(session: &StageSession, turns: &TurnLog, fallback: &str) {
+    if turns.entries.is_empty() {
+        session.record_model_turn(&strip_leaked_tool_call_markup(fallback));
+        return;
+    }
+
+    let multi = turns.is_multi_author();
+    for (author, text) in &turns.entries {
+        let cleaned = strip_leaked_tool_call_markup(text);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if multi {
+            session.record_model_turn(&format!("[{}]\n{}", author, cleaned));
+        } else {
+            session.record_model_turn(&cleaned);
+        }
+    }
+}
+
+/// Try to recover a document the model wrote but never saved.
+///
+/// Only a fragment that begins with a level-1 heading is considered: narration
+/// without one is not a document, and writing it would manufacture exactly the
+/// "the artifact exists" signal that validation is meant to protect.
+fn recover_artifact_from_turns(turns: &TurnLog, followup: &TurnLog) -> Option<String> {
+    let mut best: Option<String> = None;
+    for log in [turns, followup] {
+        for (_, text) in &log.entries {
+            let cleaned = strip_leaked_tool_call_markup(text);
+            if let Some(doc) = markdown_body(&cleaned)
+                && best.as_ref().is_none_or(|current| doc.len() > current.len())
+            {
+                best = Some(doc);
+            }
+        }
+    }
+    best
+}
+
+/// Slice the text from its first level-1 heading to the end.
+fn markdown_body(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("# "))?;
+    let body = lines[start..].join("\n");
+    let body = body.trim();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+fn write_artifact(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+}
+
+/// True when this event replays the whole turn instead of a delta.
+///
+/// In SSE mode `LlmAgent` yields every chunk and then, on the final
+/// non-`partial` chunk, substitutes the **accumulated** content so the consumer
+/// can persist a complete turn. Appending that event to the deltas that produced
+/// it duplicates the whole answer — once in the UI and once in the transcript
+/// that the next turn reads back.
+fn is_content_aggregate(event: &Event) -> bool {
+    event
+        .llm_response
+        .provider_metadata
+        .as_ref()
+        .and_then(|meta| meta.get("content_complete"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Control tokens models use for tool calling, which leak into text when the
+/// serving endpoint fails to turn them into a `tool_calls` entry.
+///
+/// DeepSeek's DSML markup is the one actually observed on
+/// NVIDIA's OpenAI-compatible endpoint with `deepseek-v4.1-flash`: the model
+/// emitted `<｜DSML｜function_calls>` (only `<｜DSML｜ calls>` survived) as
+/// *content*, so `save_prd_doc` never ran and the artifact was never written.
+const LEAKED_TOOL_CALL_MARKERS: &[&str] = &[
+    "<｜DSML｜",
+    "<｜tool▁",
+    "<tool_call>",
+    "<|python_tag|>",
+    "[TOOL_CALLS]",
+    "<|action_start|>",
+];
+
+/// Which marker leaked into `text`, if any.
+fn leaked_tool_call_marker(text: &str) -> Option<&'static str> {
+    LEAKED_TOOL_CALL_MARKERS
+        .iter()
+        .find(|marker| text.contains(**marker))
+        .copied()
+}
+
+/// Drop leaked tool-call markup from text that is about to be stored.
+///
+/// The transcript is fed back to the model on the next turn; keeping a mangled
+/// control token in it invites the model to produce the same broken syntax
+/// again.
+fn strip_leaked_tool_call_markup(text: &str) -> String {
+    let mut cleaned = text.to_string();
+    for marker in LEAKED_TOOL_CALL_MARKERS {
+        if cleaned.contains(marker) {
+            cleaned = cleaned.replace(marker, "");
+        }
+    }
+    cleaned.trim().to_string()
 }
 
 /// Helper to extract text from Event
@@ -1517,39 +2111,453 @@ pub fn extract_text_from_event(event: &Event) -> Option<String> {
 /// "TODO", "FIXME", or near-empty documents. Returns `Ok(())` when the
 /// content looks valid, otherwise returns an error message describing the issue.
 fn validate_artifact_content(stage_name: &str, content: &str) -> std::result::Result<(), String> {
+    const PLACEHOLDER_MARKERS: &[&str] = &[
+        "TODO",
+        "TBD",
+        "FIXME",
+        "PLACEHOLDER",
+        "NOT IMPLEMENTED",
+        "LOREM IPSUM",
+        "<insert",
+        "待补充",
+        "待完善",
+    ];
+
     let trimmed = content.trim();
 
     if trimmed.is_empty() {
         return Err(format!("Stage '{}' produced an empty artifact", stage_name));
     }
 
-    if trimmed.chars().count() < 50 {
+    // Structural expectations per document stage. These thresholds are set to
+    // reject stubs, NOT to judge writing quality — a concise but complete
+    // document must pass. Quality judgement belongs to the critic agent, which
+    // can read context; a character counter cannot.
+    let (min_chars, min_headings, min_body_chars) = match stage_name {
+        "idea" => (120, 1, 50),
+        "prd" => (400, 2, 200),
+        "design" => (400, 2, 200),
+        "plan" => (400, 2, 200),
+        "check" => (200, 1, 80),
+        "delivery" => (200, 1, 80),
+        _ => (150, 1, 60),
+    };
+
+    let char_count = trimmed.chars().count();
+    if char_count < min_chars {
         return Err(format!(
-            "Stage '{}' produced an artifact that is too short ({} chars). Provide a complete document.",
-            stage_name,
-            trimmed.chars().count()
+            "Stage '{}' artifact is too short: {} characters, expected at least {}. Write the complete document.",
+            stage_name, char_count, min_chars
         ));
     }
 
-    // Reject documents that are only placeholders.
-    let upper = trimmed.to_uppercase();
-    let placeholder_only = ["TODO", "FIXME", "TBD", "PLACEHOLDER", "NOT IMPLEMENTED"]
-        .iter()
-        .any(|p| upper.contains(p));
-    if placeholder_only {
+    let num_lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+
+    let headings = count_markdown_headings(trimmed);
+    if headings < min_headings {
         return Err(format!(
-            "Stage '{}' artifact appears to contain only placeholder text (TODO/FIXME/TBD). Provide complete content.",
-            stage_name
+            "Stage '{}' artifact has {} markdown heading(s), expected at least {}. Use a clear '#'/'##' structure.",
+            stage_name, headings, min_headings
         ));
     }
 
-    // Markdown artifacts should contain at least one heading.
-    if stage_name != "coding" && !content.contains('#') {
+    // Placeholder detection: a document that is mostly TODOs is not a deliverable.
+    // A few TODO mentions inside real content are legitimate (e.g. a roadmap),
+    // so we look at the ratio instead of naive substring matching.
+    let placeholder_lines = trimmed
+        .lines()
+        .filter(|line| {
+            let upper = line.to_uppercase();
+            !line.trim().is_empty() && PLACEHOLDER_MARKERS.iter().any(|m| upper.contains(&m.to_uppercase()))
+        })
+        .count();
+
+    let body_chars = body_char_count(trimmed, PLACEHOLDER_MARKERS);
+
+    let placeholder_ratio = if num_lines > 0 {
+        placeholder_lines as f64 / num_lines as f64
+    } else {
+        0.0
+    };
+
+    if placeholder_ratio > 0.3 {
         return Err(format!(
-            "Stage '{}' markdown artifact is missing headings. Use proper markdown structure.",
-            stage_name
+            "Stage '{}' artifact is mostly placeholders: {} of {} non-empty lines contain TODO/TBD/placeholder markers. Fill in the real content.",
+            stage_name, placeholder_lines, num_lines
+        ));
+    }
+
+    if body_chars < min_body_chars {
+        return Err(format!(
+            "Stage '{}' artifact has only {} characters of body text (excluding headings and placeholders), expected at least {}. Expand the actual content.",
+            stage_name, body_chars, min_body_chars
         ));
     }
 
     Ok(())
+}
+
+/// Count markdown ATX headings (`#` … `######` followed by a space).
+fn count_markdown_headings(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+            hashes > 0 && hashes <= 6 && trimmed[hashes..].starts_with(' ')
+        })
+        .count()
+}
+
+/// Characters of actual prose, excluding headings and placeholder-only lines.
+fn body_char_count(content: &str, placeholder_markers: &[&str]) -> usize {
+    content
+        .lines()
+        .map(|line| line.trim())
+        .filter(|line| {
+            if line.is_empty() || line.starts_with('#') {
+                return false;
+            }
+            let upper = line.to_uppercase();
+            !placeholder_markers.iter().any(|m| upper.contains(&m.to_uppercase()))
+        })
+        .map(|line| line.chars().count())
+        .sum()
+}
+
+// ============================================================================
+// Unit tests — completion evidence & artifact validation
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_file(dir: &Path, name: &str, content: &str) {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn test_snapshot_detects_created_file() {
+        let dir = TempDir::new().unwrap();
+        let snapshot = WorkspaceSnapshot::capture(dir.path());
+
+        assert!(snapshot.changed_paths(dir.path()).is_empty());
+
+        write_file(dir.path(), "src/main.rs", "fn main() {}");
+        assert_eq!(snapshot.changed_paths(dir.path()), vec!["src/main.rs"]);
+    }
+
+    #[test]
+    fn test_snapshot_detects_modified_file() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "a.txt", "v1");
+        let snapshot = WorkspaceSnapshot::capture(dir.path());
+
+        // Different length guarantees detection even with coarse mtime.
+        write_file(dir.path(), "a.txt", "v2-with-more-content");
+        assert_eq!(snapshot.changed_paths(dir.path()), vec!["a.txt"]);
+    }
+
+    #[test]
+    fn test_snapshot_ignores_build_and_dependency_dirs() {
+        let dir = TempDir::new().unwrap();
+        let snapshot = WorkspaceSnapshot::capture(dir.path());
+
+        write_file(dir.path(), "node_modules/pkg/index.js", "x");
+        write_file(dir.path(), "target/debug/app", "x");
+        write_file(dir.path(), ".git/HEAD", "x");
+
+        assert!(
+            snapshot.changed_paths(dir.path()).is_empty(),
+            "build/dependency dirs must not count as agent output"
+        );
+    }
+
+    #[test]
+    fn test_complete_prd_passes_validation() {
+        let content = r#"# Product Requirements Document
+
+## Overview
+This iteration builds a task tracker for small teams, covering creation,
+assignment and completion of tasks with a shared board.
+
+## Requirements
+- Users can create, edit and archive tasks with title, assignee and due date.
+- The board groups tasks by status and supports drag-free status changes.
+- Every change is persisted locally and restored on restart.
+
+## Acceptance Criteria
+A reviewer can create three tasks, move them across columns and confirm the
+state survives an application restart.
+"#;
+        assert!(validate_artifact_content("prd", content).is_ok());
+    }
+
+    #[test]
+    fn test_short_artifact_is_rejected() {
+        let err = validate_artifact_content("prd", "# PRD\n\nTiny.").unwrap_err();
+        assert!(err.contains("too short"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_placeholder_heavy_artifact_is_rejected() {
+        let mut content = String::from("# PRD\n\n## Overview\n");
+        for _ in 0..12 {
+            content.push_str("- TODO: fill in this section later\n");
+        }
+        content.push_str("## Notes\nSome real content that is long enough to look plausible.\n");
+
+        let err = validate_artifact_content("prd", &content).unwrap_err();
+        assert!(
+            err.contains("placeholder") || err.contains("body text"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_todo_mentioned_as_roadmap_item_is_allowed() {
+        // A real document may legitimately mention TODO in one line out of many.
+        let content = r#"# Delivery Report
+
+## Summary
+The iteration delivered a working task board with persistence and filtering.
+
+## Known Limitations
+- TODO management is not part of this scope.
+- Bulk import is deferred to the next iteration.
+
+## Verification
+All acceptance tests pass and the build is clean.
+"#;
+        assert!(validate_artifact_content("delivery", content).is_ok());
+    }
+
+    #[test]
+    fn test_missing_headings_is_rejected() {
+        let content = "Just a wall of text without any markdown structure. ".repeat(20);
+        let err = validate_artifact_content("plan", &content).unwrap_err();
+        assert!(err.contains("heading"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_count_markdown_headings() {
+        assert_eq!(count_markdown_headings("# A\n## B\n#### D\nnot a heading\n"), 3);
+        // `#include` is code, not a heading
+        assert_eq!(count_markdown_headings("#include <stdio.h>\n"), 0);
+    }
+
+    fn test_context(workspace: &Path) -> PipelineContext {
+        let project = crate::domain::Project::new("temp");
+        let iteration =
+            crate::domain::Iteration::create_genesis(&project, "Test iteration".into(), "Build a task board".into());
+        PipelineContext::new(project, iteration, workspace.to_path_buf())
+    }
+
+    #[test]
+    fn continuation_prompt_drops_the_reinjected_artifacts() {
+        // The whole point of keeping the transcript: a revision turn must not
+        // pay for the upstream documents a second time.
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        write_file(
+            dir.path(),
+            "artifacts/idea.md",
+            "# Idea\n\nA task board with columns, drag-free status changes and local persistence.",
+        );
+
+        let ctx = test_context(&workspace);
+
+        let first_turn = build_prompt(&ctx, "prd", None, None);
+        assert!(
+            first_turn.contains("A task board with columns"),
+            "the first turn must carry the upstream artifact"
+        );
+
+        let revision = build_continuation_prompt(&ctx, "prd", Some("add offline mode"), None);
+        assert!(
+            !revision.contains("A task board with columns"),
+            "a continuation must not re-inject the artifact"
+        );
+        assert!(revision.contains("add offline mode"), "feedback must survive");
+        assert!(
+            revision.contains("save_prd_doc"),
+            "a revision must still remember to persist the artifact"
+        );
+        assert!(
+            revision.chars().count() < first_turn.chars().count(),
+            "continuation prompt must be strictly smaller than a full re-injection"
+        );
+    }
+
+    #[test]
+    fn first_turn_prompt_carries_the_iteration_goal() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ctx = test_context(&workspace);
+
+        let prompt = build_prompt(&ctx, "idea", None, None);
+        assert!(prompt.contains("Build a task board"));
+        assert!(prompt.contains("save_idea"));
+    }
+
+    #[test]
+    fn resume_prompt_without_feedback_points_at_the_files() {        // A resumed run cannot know whether the previous turn finished, so the
+        // prompt must offer both branches and say which source wins on conflict.
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ctx = test_context(&workspace);
+
+        let prompt = build_continuation_prompt(&ctx, "prd", None, None);
+
+        assert!(
+            prompt.contains("already complete"),
+            "the prompt must not assume the previous turn died halfway"
+        );
+        assert!(
+            prompt.contains("the file wins"),
+            "conflicting context must defer to disk"
+        );
+        assert!(prompt.contains(&workspace.display().to_string()));
+    }
+
+    #[test]
+    fn test_summarize_stream_errors_truncates() {
+        let errors = vec![
+            "first error".to_string(),
+            "x".repeat(1000),
+            "third".to_string(),
+            "fourth".to_string(),
+        ];
+        let summary = summarize_stream_errors(&errors);
+        assert!(summary.contains("first error"));
+        assert!(summary.contains("(+1 more)"));
+        assert!(summary.len() < 800);
+    }
+
+    // ------------------------------------------------------------------
+    // Stream assembly: aggregate replay, author attribution, leaked markup
+    // ------------------------------------------------------------------
+
+    fn event_with_metadata(author: &str, text: &str, complete: bool) -> Event {
+        let mut event = Event::new("inv-1");
+        event.author = author.to_string();
+        event.set_content(Content::new("model").with_text(text));
+        if complete {
+            event.llm_response.provider_metadata =
+                Some(serde_json::json!({ "content_complete": true }));
+        }
+        event
+    }
+
+    #[test]
+    fn aggregate_event_is_detected_but_deltas_are_not() {
+        // `LlmAgent` marks the final chunk of a turn with `content_complete` and
+        // puts the whole turn in it. Appending that to the deltas it repeats the
+        // answer — which is exactly what the UI and the transcript showed.
+        assert!(is_content_aggregate(&event_with_metadata("prd_actor", "a", true)));
+        assert!(!is_content_aggregate(&event_with_metadata("prd_actor", "a", false)));
+    }
+
+    #[test]
+    fn turn_log_merges_deltas_but_not_authors() {
+        let mut turns = TurnLog::default();
+        turns.record("prd_actor", "Writing ");
+        turns.record("prd_actor", "the doc.");
+        turns.record("prd_critic", "Artifact missing.");
+
+        assert_eq!(turns.entries.len(), 2, "one entry per contiguous turn");
+        assert_eq!(turns.entries[0].1, "Writing the doc.");
+        assert_eq!(turns.entries[1].0, "prd_critic");
+        assert!(turns.is_multi_author());
+    }
+
+    #[test]
+    fn transcript_labels_each_agent_so_the_actor_does_not_own_the_critique() {
+        let session = StageSession::in_memory("iter-test", "prd");
+        let mut turns = TurnLog::default();
+        turns.record("prd_actor", "PRD drafted, saving now.");
+        turns.record("prd_critic", "load_prd_doc failed: file not found.");
+
+        record_turns(&session, &turns, "");
+
+        let history = session.conversation_history();
+        assert_eq!(history.len(), 2);
+        let first = history[0].parts[0].text().unwrap_or_default();
+        let second = history[1].parts[0].text().unwrap_or_default();
+        assert!(first.starts_with("[prd_actor]"), "got: {first}");
+        assert!(second.starts_with("[prd_critic]"), "got: {second}");
+    }
+
+    #[test]
+    fn single_author_transcript_stays_unlabelled() {
+        let session = StageSession::in_memory("iter-test", "idea");
+        let mut turns = TurnLog::default();
+        turns.record("idea_agent", "Idea recorded.");
+
+        record_turns(&session, &turns, "");
+
+        let history = session.conversation_history();
+        let text = history[0].parts[0].text().unwrap_or_default();
+        assert_eq!(text, "Idea recorded.");
+    }
+
+    #[test]
+    fn leaked_tool_call_markup_is_recognised_and_stripped() {
+        // Observed on NVIDIA's OpenAI-compatible endpoint with
+        // deepseek-v4.1-flash: the model's `save_prd_doc` call arrived as
+        // content starting with this token, so the file was never written.
+        let raw = "<｜DSML｜ calls>\nNow let me generate and save the PRD.";
+        assert_eq!(leaked_tool_call_marker(raw), Some("<｜DSML｜"));
+        assert_eq!(
+            strip_leaked_tool_call_markup(raw),
+            "calls>\nNow let me generate and save the PRD."
+        );
+
+        let clean = "The PRD has been written to artifacts/prd.md.";
+        assert!(leaked_tool_call_marker(clean).is_none());
+        assert_eq!(strip_leaked_tool_call_markup(clean), clean);
+    }
+
+    #[test]
+    fn artifact_is_recoverable_from_prose_but_not_from_narration() {
+        let mut turns = TurnLog::default();
+        turns.record(
+            "prd_actor",
+            "Now let me generate the document.\n\n# Task Board PRD\n\n## Overview\n\
+             A board with columns, drag-free status changes and local persistence, built \
+             for a single user who wants to keep track of work without a server.\n\n\
+             ## Requirements\n\
+             Users can create, move and archive tasks. Every change is persisted locally \
+             and restored on restart. Columns are fixed to the three workflow states so \
+             the board stays readable on a small screen.\n\n\
+             ## Acceptance Criteria\n\
+             A reviewer can create three tasks, move them across columns and confirm the \
+             state survives an application restart.\n",
+        );
+
+        let recovered = recover_artifact_from_turns(&turns, &TurnLog::default())
+            .expect("a heading-flanked document must be recoverable");
+        assert!(recovered.starts_with("# Task Board PRD"));
+        assert!(!recovered.contains("Now let me generate"));
+        assert!(validate_artifact_content("prd", &recovered).is_ok());
+
+        // Pure narration has no document in it and must not land on disk as one.
+        let mut narration = TurnLog::default();
+        narration.record(
+            "prd_actor",
+            "I'll start by detecting the mode, then load the existing codebase.",
+        );
+        assert!(recover_artifact_from_turns(&narration, &TurnLog::default()).is_none());
+    }
 }

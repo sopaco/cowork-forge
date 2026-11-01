@@ -194,6 +194,23 @@ export function useAppEvents(userInput: string, setUserInput: (input: string) =>
 					message.success('Iteration completed');
 				}),
 
+				listen('iteration_cancelled', (event) => {
+					// The pipeline pauses rather than fails on a stop request, so
+					// the iteration keeps its completed stages and can be resumed.
+					const iterationId = event.payload as string;
+					agentActions.setProcessing(false);
+					projectActions.setIsExecuting(false);
+					agentActions.setCurrentAgent(null);
+					agentActions.setCurrentStage(null);
+					agentActions.setInputRequest(null);
+					projectActions.updateCurrentIterationStatus('Paused');
+					projectActions.loadProject();
+					uiState.triggerMemoryRefresh();
+					uiState.triggerKnowledgeRefresh();
+					agentActions.loadPMWelcomeMessage(iterationId);
+					message.warning('Iteration stopped — you can resume it later');
+				}),
+
 				listen('iteration_failed', (event) => {
 					const [, error] = event.payload as [string, string];
 					agentActions.setProcessing(false);

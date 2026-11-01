@@ -466,31 +466,17 @@ pub(crate) fn format_window_title(project_name: Option<&str>) -> String {
 /// This should be called when opening a project to ensure no "orphaned" running states
 fn reset_running_iterations() {
     use cowork_core::persistence::IterationStore;
-    use cowork_core::domain::IterationStatus;
 
-    let iteration_store = IterationStore::new();
-
-    match iteration_store.load_all() {
-        Ok(iterations) => {
-            let mut reset_count = 0;
-            for mut iteration in iterations {
-                // Check if iteration is in Running state
-                if iteration.status == IterationStatus::Running {
-                    println!("[GUI] Resetting iteration '{}' from Running to Paused", iteration.id);
-                    iteration.status = IterationStatus::Paused;
-                    if let Err(e) = iteration_store.save(&iteration) {
-                        tracing::warn!("[GUI] Failed to reset iteration {}: {}", iteration.id, e);
-                    } else {
-                        reset_count += 1;
-                    }
-                }
-            }
-            if reset_count > 0 {
-                println!("[GUI] Reset {} running iteration(s) to paused", reset_count);
-            }
+    // Nothing is executing in this process at project-open time, so a `Running`
+    // iteration on disk was left behind by a run that was killed. The core keeps
+    // the single implementation of that recovery, shared with the CLI.
+    match IterationStore::new().heal_stale_running() {
+        Ok(healed) if !healed.is_empty() => {
+            println!("[GUI] Reset {} running iteration(s) to paused: {:?}", healed.len(), healed);
         }
+        Ok(_) => {}
         Err(e) => {
-            tracing::warn!("[GUI] Failed to load iterations for reset: {}", e);
+            tracing::warn!("[GUI] Failed to reset running iterations: {}", e);
         }
     }
 }
@@ -875,6 +861,7 @@ pub fn run() {
             iteration_commands::gui_get_iterations,
             iteration_commands::gui_get_iteration,
             iteration_commands::gui_execute_iteration,
+            iteration_commands::gui_cancel_iteration,
             iteration_commands::gui_continue_iteration,
             iteration_commands::gui_retry_iteration,
             iteration_commands::gui_delete_iteration,

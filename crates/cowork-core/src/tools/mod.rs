@@ -41,6 +41,60 @@ pub fn get_required_array_param<'a>(args: &'a Value, key: &str) -> Result<&'a Ve
         .ok_or_else(|| AdkError::tool(format!("Missing required parameter: {}", key)))
 }
 
+/// Resolve the current iteration workspace directory.
+///
+/// All filesystem-facing tools MUST operate inside this directory. Using the
+/// process CWD instead silently targets the wrong project: the agent would
+/// edit/read/test the framework's own repository rather than the iteration
+/// workspace it is supposed to be building.
+pub fn current_workspace_dir() -> Result<std::path::PathBuf, AdkError> {
+    let iteration_id = crate::persistence::get_iteration_id().ok_or_else(|| {
+        AdkError::tool(
+            "Iteration ID not set. Filesystem tools require an active iteration.".to_string(),
+        )
+    })?;
+
+    let workspace = crate::persistence::IterationStore::new()
+        .workspace_path(&iteration_id)
+        .map_err(|e| AdkError::tool(format!("Failed to resolve workspace path: {}", e)))?;
+
+    std::fs::create_dir_all(&workspace)
+        .map_err(|e| AdkError::tool(format!("Failed to create workspace: {}", e)))?;
+
+    Ok(workspace)
+}
+
+/// Truncate command/tool output while keeping both the head and the tail.
+///
+/// Build and test output is unbounded. Feeding it back verbatim blows up the
+/// context window and buries the actual error; dropping the tail loses the
+/// compiler error. Keeping both ends is the compromise every coding agent uses.
+pub fn truncate_tool_output(text: &str, max_chars: usize, tail_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return (text.to_string(), false);
+    }
+
+    let tail_budget = tail_chars.min(max_chars / 2);
+    let head_budget = max_chars.saturating_sub(tail_budget);
+
+    let head: String = text.chars().take(head_budget).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_budget))
+        .collect();
+
+    (
+        format!(
+            "{}\n\n...[{} characters omitted]...\n\n{}",
+            head,
+            total - head_budget - tail_budget,
+            tail
+        ),
+        true,
+    )
+}
+
 // ============================================================================
 // Tool Notification System
 // ============================================================================
@@ -118,6 +172,7 @@ pub fn notify_tool_result(tool_name: &str, result: &Result<Value, AdkError>) {
 pub mod file_tools;
 pub mod hitl_content_tools;
 pub mod test_lint_tools;
+pub mod search_tools;
 
 // Data operation tools
 pub mod data_tools;
@@ -158,6 +213,7 @@ pub mod mcp_tools;
 pub use file_tools::*;
 pub use hitl_content_tools::*;
 pub use test_lint_tools::*;
+pub use search_tools::*;
 pub use data_tools::*;
 pub use validation_tools::*;
 pub use control_tools::*;

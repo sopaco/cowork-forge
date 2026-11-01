@@ -58,6 +58,10 @@ pub async fn execute(iteration_id: Option<String>) -> Result<()> {
     let interaction = Arc::new(CliBackend::new());
     let executor = IterationExecutor::new(interaction);
 
+    // First Ctrl+C stops the pipeline cooperatively (iteration saved as Paused);
+    // a second one quits immediately.
+    cowork_core::cancellation::install_ctrl_c_handler();
+
     let model_config = load_config()
         .context("Failed to load LLM configuration. Run 'cowork config' to set up.")?;
 
@@ -66,6 +70,11 @@ pub async fn execute(iteration_id: Option<String>) -> Result<()> {
 
     match executor.continue_iteration(&mut project, &iteration_id, Some(model)).await {
         Ok(_) => {
+            // Stopped and finished both return `Ok(())`; say which one happened.
+            if cowork_core::cancellation::is_cancelled() {
+                println!("\n⏹ Iteration stopped before finishing — run this command again to resume.");
+                return Ok(());
+            }
             println!("\n✅ Iteration completed!");
             Ok(())
         }

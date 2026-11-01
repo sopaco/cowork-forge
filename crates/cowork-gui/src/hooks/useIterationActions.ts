@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { App as AntApp } from 'antd';
 import { useProjectStore, useAgentStore, useUIStore } from '../stores';
 import { useShallow } from 'zustand/react/shallow';
@@ -20,11 +20,12 @@ export function useIterationActions() {
 	// Agent store
 	const agentActions = useAgentStore(
 		useShallow(s => ({
+			isProcessing: s.isProcessing,
 			setProcessing: s.setProcessing,
 			setPmProcessing: s.setPmProcessing,
 		}))
 	);
-	const { setProcessing, setPmProcessing } = agentActions;
+	const { isProcessing, setProcessing, setPmProcessing } = agentActions;
 
 	// UI store
 	const uiState = useUIStore(
@@ -81,6 +82,33 @@ export function useIterationActions() {
 	}, [currentIteration, setProcessing, message]);
 
 	/**
+	 * Ask the running pipeline to stop.
+	 *
+	 * Cooperative: the agent polls a cancel flag at every turn and tool dispatch,
+	 * so this returns immediately and the run winds down within one step. The
+	 * `iteration_cancelled` event does the UI cleanup.
+	 */
+	const [isCancelling, setIsCancelling] = useState(false);
+
+	const handleCancelIteration = useCallback(async () => {
+		setIsCancelling(true);
+		try {
+			await API.iteration.cancel();
+			message.warning('Stopping iteration...');
+		} catch (error) {
+			message.error('Failed to stop iteration: ' + error);
+			setIsCancelling(false);
+		}
+	}, [message]);
+
+	// Clear the stop spinner only once the run has actually wound down, so the
+	// button does not flick back to "Stop" while the agent is still finishing
+	// its in-flight step.
+	useEffect(() => {
+		if (!isProcessing) setIsCancelling(false);
+	}, [isProcessing]);
+
+	/**
 	 * Handle opening project folder
 	 */
 	const handleOpenProjectFolder = useCallback(async () => {
@@ -127,6 +155,8 @@ export function useIterationActions() {
 	return {
 		handleSelectIteration,
 		handleExecuteIteration,
+		handleCancelIteration,
+		isCancelling,
 		handleOpenProjectFolder,
 		handleOpenIterationFolder,
 		handleCommandSelect

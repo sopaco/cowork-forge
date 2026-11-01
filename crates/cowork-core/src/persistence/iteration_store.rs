@@ -89,6 +89,41 @@ impl IterationStore {
         Ok(iterations.into_iter().map(|i| i.to_summary()).collect())
     }
 
+    /// Downgrade `Running` iterations to `Paused`.
+    ///
+    /// A run that was killed — crash, `SIGKILL`, machine sleep — leaves its
+    /// iteration marked `Running` on disk with nothing actually executing. The
+    /// UI then has no way forward: "Start" does not apply to a running
+    /// iteration, "Continue" does not either, and `continue_iteration` refuses
+    /// it, so the only escape is deleting the iteration.
+    ///
+    /// Called at startup, when this process provably holds no execution guard,
+    /// so "Running" cannot be true. Returns the ids that were healed.
+    pub fn heal_stale_running(&self) -> anyhow::Result<Vec<String>> {
+        if crate::execution_guard::is_execution_in_progress() {
+            return Ok(Vec::new());
+        }
+
+        let mut healed = Vec::new();
+        for mut iteration in self.load_all()? {
+            if iteration.status == crate::domain::IterationStatus::Running {
+                iteration.pause();
+                self.save(&iteration)?;
+                healed.push(iteration.id.clone());
+            }
+        }
+
+        if !healed.is_empty() {
+            tracing::warn!(
+                "[Persistence] Marked {} iteration(s) as Paused — they were left Running by an interrupted run: {:?}",
+                healed.len(),
+                healed
+            );
+        }
+
+        Ok(healed)
+    }
+
     /// Get workspace path for iteration (V2 architecture: iteration-specific workspace)
     /// Uses get_cowork_dir() which respects the global workspace path set by GUI
     pub fn workspace_path(&self, iteration_id: &str) -> anyhow::Result<PathBuf> {
@@ -129,5 +164,62 @@ impl IterationStore {
 impl Default for IterationStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod heal_tests {
+    use super::*;
+    use crate::domain::{Iteration, IterationStatus, Project};
+
+    /// The workspace path is process-global, so these tests take a lock.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn running_iterations_are_downgraded_to_paused() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::persistence::set_workspace_path(dir.path().to_path_buf());
+
+        let store = IterationStore::new();
+        let project = Project::new("temp");
+        let mut iteration =
+            Iteration::create_genesis(&project, "Interrupted".into(), "d".into());
+        iteration.resume(); // what a killed run leaves behind
+        store.save(&iteration).unwrap();
+
+        let healed = store.heal_stale_running().unwrap();
+        assert_eq!(healed, vec![iteration.id.clone()]);
+        assert_eq!(store.load(&iteration.id).unwrap().status, IterationStatus::Paused);
+
+        // Idempotent: a second pass finds nothing to do.
+        assert!(store.heal_stale_running().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_and_draft_iterations_are_left_alone() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::persistence::set_workspace_path(dir.path().to_path_buf());
+
+        let store = IterationStore::new();
+        let project = Project::new("temp");
+
+        let draft = Iteration::create_genesis(&project, "Draft".into(), "d".into());
+        store.save(&draft).unwrap();
+
+        // Iteration ids are timestamp-based, so build the second one from a copy
+        // with an explicit id rather than racing another `create_genesis`.
+        let mut completed = draft.clone();
+        completed.id = format!("{}-done", draft.id);
+        completed.complete();
+        store.save(&completed).unwrap();
+
+        assert!(store.heal_stale_running().unwrap().is_empty());
+        assert_eq!(store.load(&draft.id).unwrap().status, IterationStatus::Draft);
+        assert_eq!(
+            store.load(&completed.id).unwrap().status,
+            IterationStatus::Completed
+        );
     }
 }

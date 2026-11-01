@@ -30,7 +30,40 @@ pub struct LlmConfig {
     pub api_base_url: String,
     pub api_key: String,
     pub model_name: String,
+
+    /// Average requests per minute allowed for this provider.
+    ///
+    /// `None` uses [`DEFAULT_RATE_LIMIT_PER_MINUTE`]; `Some(0)` disables
+    /// client-side throttling entirely (useful for gateways that enforce their
+    /// own quota and reject the artificial delay).
+    ///
+    /// This is a *client* throttle: it exists so a tight tool loop does not
+    /// hammer a provider into 429s. Getting it wrong in the high direction costs
+    /// retries; getting it wrong in the low direction costs wall-clock time on
+    /// every single LLM call.
+    #[serde(default)]
+    pub rate_limit_per_minute: Option<u32>,
+
+    /// Requests allowed to fire back-to-back before the average rate applies.
+    #[serde(default)]
+    pub max_burst: Option<u32>,
+
+    /// Per-request timeout in seconds (covers "connected but never answers").
+    ///
+    /// `None` uses the built-in 600s budget.
+    #[serde(default)]
+    pub request_timeout_secs: Option<u64>,
 }
+
+/// Requests per minute used when the config does not say.
+///
+/// 60 matches the most common hard cap among hosted providers (and the usual
+/// tier-1 default), so a tool loop is not throttled to a crawl while still
+/// staying under the ceiling.
+pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
+
+/// Burst allowance used when the config does not say.
+pub const DEFAULT_MAX_BURST: u32 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EmbeddingConfig {
@@ -119,6 +152,9 @@ impl Default for ModelConfig {
                 api_base_url: String::new(),
                 api_key: String::new(),
                 model_name: String::new(),
+                rate_limit_per_minute: None,
+                max_burst: None,
+                request_timeout_secs: None,
             },
             embedding: EmbeddingConfig::default(),
             coding_agent: ExternalAgentConfig::default(),
@@ -170,6 +206,9 @@ impl ModelConfig {
                 api_key: std::env::var("LLM_API_KEY").with_context(|| "LLM_API_KEY not set")?,
                 model_name: std::env::var("LLM_MODEL_NAME")
                     .with_context(|| "LLM_MODEL_NAME not set")?,
+                rate_limit_per_minute: None,
+                max_burst: None,
+                request_timeout_secs: None,
             },
             embedding: EmbeddingConfig::default(),
             coding_agent: ExternalAgentConfig::default(),
@@ -259,15 +298,33 @@ pub fn create_llm_client(config: &LlmConfig) -> Result<Arc<dyn Llm>> {
 
     let client =
         OpenAIClient::new(openai_config).with_context(|| "Failed to create OpenAI client")?;
+    let base: Arc<dyn Llm> = Arc::new(client);
 
-    // Use token bucket rate limiter: 5 burst requests, 30 req/min average
-    let rate_limited_client = TokenBucketRateLimiter::with_defaults(Arc::new(client));
+    // Client-side throttle. `Some(0)` means "the provider enforces its own
+    // quota, stop adding latency": an uncompensated 30 req/min default was
+    // adding seconds of idle time to every tool-loop step.
+    let throttled: Arc<dyn Llm> = match config.rate_limit_per_minute {
+        Some(0) => {
+            tracing::info!("[LLM] Client-side rate limiting disabled by config");
+            base
+        }
+        requested => {
+            let rpm = requested.unwrap_or(DEFAULT_RATE_LIMIT_PER_MINUTE).max(1);
+            let burst = config.max_burst.unwrap_or(DEFAULT_MAX_BURST).max(1);
+            tracing::debug!("[LLM] Rate limiting at {} req/min (burst {})", rpm, burst);
+            Arc::new(TokenBucketRateLimiter::new(base, burst, rpm))
+        }
+    };
 
     // 超时兜底放在最外层：上游"连上就不回包"时，限流器与 RPC 都不会自己超时，
     // 调用方的 future 会永久 pending。这一层保证任何调用都有确定结局。
-    let timeout_client = TimeoutLlm::with_defaults(Arc::new(rate_limited_client));
+    let timeout = config
+        .request_timeout_secs
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(crate::llm::timeout::DEFAULT_REQUEST_TIMEOUT);
 
-    Ok(Arc::new(timeout_client))
+    Ok(Arc::new(TimeoutLlm::new(throttled, timeout, timeout)))
 }
 
 #[cfg(test)]
@@ -407,6 +464,40 @@ model_name = "gpt-5"
         assert_eq!(config.coding_agent.agent_type, DEFAULT_AGENT_TYPE);
         assert_eq!(config.coding_agent.command, DEFAULT_AGENT_COMMAND);
         assert!(config.validate().is_ok(), "禁用状态不应被校验拦下");
+    }
+
+    #[test]
+    fn llm_config_without_rate_limit_keys_parses() {
+        // Existing config.toml files predate these knobs; they must keep loading.
+        let toml_content = r#"
+[llm]
+api_base_url = "http://localhost:8000/v1"
+api_key = "test-key"
+model_name = "gpt-5"
+        "#;
+
+        let config: ModelConfig = toml::from_str(toml_content).unwrap();
+        assert!(config.llm.rate_limit_per_minute.is_none());
+        assert!(config.llm.max_burst.is_none());
+        assert!(config.llm.request_timeout_secs.is_none());
+    }
+
+    #[test]
+    fn llm_config_rate_limit_can_be_tuned_or_disabled() {
+        let toml_content = r#"
+[llm]
+api_base_url = "http://localhost:8000/v1"
+api_key = "test-key"
+model_name = "gpt-5"
+rate_limit_per_minute = 0
+max_burst = 20
+request_timeout_secs = 120
+        "#;
+
+        let config: ModelConfig = toml::from_str(toml_content).unwrap();
+        assert_eq!(config.llm.rate_limit_per_minute, Some(0));
+        assert_eq!(config.llm.max_burst, Some(20));
+        assert_eq!(config.llm.request_timeout_secs, Some(120));
     }
 
     #[test]

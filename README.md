@@ -405,6 +405,11 @@ Cowork Forge uses a `config.toml` file stored in your system's application data 
 api_base_url = "https://api.openai.com/v1"
 api_key = "sk-your-openai-api-key"
 model_name = "gpt-5"
+# Optional: client-side throttle (default 60 req/min, burst 10; 0 disables it)
+# rate_limit_per_minute = 60
+# max_burst = 10
+# Optional: per-request timeout in seconds (default 600)
+# request_timeout_secs = 600
 
 # Optional: Embedding Configuration
 [embedding]
@@ -421,6 +426,15 @@ args = ["x", "opencode-ai", "acp"]
 transport = "stdio"           # stdio or websocket
 workspace_path = ""           # optional, uses current project if empty
 ```
+
+A single stage runs for at most 3600 seconds by default. Overrunning it does not kill the process: the agent stops at its next safe boundary (next turn, next stream chunk, next tool dispatch), the iteration is saved as `Paused`, and it can be resumed whenever you want:
+
+```sh
+# Custom per-stage budget in seconds; 0 disables the bound
+COWORK_STAGE_TIMEOUT_SECS=1800 cowork continue
+```
+
+The **Stop** button in the GUI and the **first Ctrl+C** in the CLI use the same cooperative channel — a second Ctrl+C quits immediately.
 
 #### External Coding Agent Configuration
 

@@ -30,6 +30,10 @@ pub async fn execute(
     let interaction = Arc::new(CliBackend::new());
     let executor = IterationExecutor::new(interaction);
 
+    // First Ctrl+C stops the pipeline cooperatively (iteration saved as Paused);
+    // a second one quits immediately.
+    cowork_core::cancellation::install_ctrl_c_handler();
+
     let iteration = if let Some(base_id) = base {
         info!("Creating evolution iteration based on: {}", base_id);
 
@@ -83,6 +87,14 @@ pub async fn execute(
 
     match executor.execute(&mut project, &iteration.id, None, Some(model)).await {
         Ok(_) => {
+            // A stopped run is not a completed run: both return `Ok(())`, and
+            // reporting "completed" here would be the same fake success the
+            // stage result type exists to prevent.
+            if cowork_core::cancellation::is_cancelled() {
+                println!("\n⏹ Iteration '{}' stopped before finishing.", iteration.title);
+                println!("   Resume it with: cowork continue {}", iteration.id);
+                return Ok(());
+            }
             println!("\n✅ Iteration '{}' completed successfully!", iteration.title);
             println!("   Iteration ID: {}", iteration.id);
             Ok(())

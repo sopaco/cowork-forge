@@ -25,6 +25,11 @@ pub struct IterationExecutor {
 
 impl IterationExecutor {
     pub fn new(interaction: Arc<dyn InteractiveBackend>) -> Self {
+        // HITL tools (review_with_feedback_content, ask_user) reach the backend
+        // through a process-wide slot, because adk-core's ToolContext offers no
+        // way to carry one down to a tool invocation. Registering it here means
+        // every stage of this iteration can ask the user a question.
+        crate::tools::set_interaction_backend(interaction.clone());
         Self {
             project_store: ProjectStore::new(),
             iteration_store: IterationStore::new(),
@@ -89,6 +94,11 @@ impl IterationExecutor {
         // 不覆盖 CURRENT_ITERATION_ID / GOTO_STAGE_SIGNAL / 执行 LLM 等全局单例。
         // continue_iteration / retry_iteration 委托本入口，一并受保护。
         let _guard = crate::execution_guard::ExecutionGuard::try_acquire("pipeline", iteration_id)?;
+
+        // A cancel flag left over from a previous run must not abort this one.
+        // It is cleared exactly once here — never inside a stage, where doing so
+        // would swallow a stop request that arrived between stages.
+        crate::cancellation::reset_cancel();
 
         let mut iteration = self.iteration_store.load(iteration_id)?;
 
@@ -491,6 +501,24 @@ impl IterationExecutor {
                                 )
                                 .await;
                             break;
+                        }
+                        StageResult::Cancelled(reason) => {
+                            // A stop request is not a stage failure: do not retry
+                            // (the next attempt would cancel immediately and burn
+                            // another retry budget), pause the iteration instead.
+                            iteration.pause();
+                            self.iteration_store.save(&iteration)?;
+                            self.interaction
+                                .show_message_with_context(
+                                    crate::interaction::MessageLevel::Warning,
+                                    format!(
+                                        "⏹ Iteration paused: stage '{}' was cancelled ({})",
+                                        stage_name, reason
+                                    ),
+                                    MessageContext::new("Pipeline Controller").with_stage(&stage_name),
+                                )
+                                .await;
+                            return Ok(());
                         }
                     }
                 }

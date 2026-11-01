@@ -227,10 +227,11 @@ Then generate and save each artifact using save_artifact tool.
     let ctx = PipelineContext::new(project, iteration, workspace_path);
     let content = Content::new("user").with_text(&prompt);
 
-    let invocation_ctx = Arc::new(SimpleInvocationContext::new(
+    let invocation_ctx = Arc::new(SimpleInvocationContext::new_ephemeral(
         &ctx,
         &content,
         agent.clone(),
+        "import_analysis",
     ));
 
     // Execute agent - ADK automatically handles tool calling loop

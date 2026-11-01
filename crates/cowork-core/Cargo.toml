@@ -43,6 +43,7 @@ tracing = { workspace = true }
 # File operations
 walkdir = { workspace = true }
 ignore = { workspace = true }
+globset = "0.4"
 
 # HTTP client (for custom LLM provider)
 reqwest = { version = "0.13", features = ["json", "stream"] }

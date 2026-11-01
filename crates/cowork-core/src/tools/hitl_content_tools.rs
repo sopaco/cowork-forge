@@ -21,6 +21,55 @@ pub(crate) fn get_interaction_backend() -> Option<Arc<dyn InteractiveBackend + S
     INTERACTION_BACKEND.lock().unwrap().clone()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A backend that answers without touching the terminal.
+    struct SilentBackend;
+
+    #[async_trait]
+    impl InteractiveBackend for SilentBackend {
+        async fn show_message(&self, _level: MessageLevel, _content: String) {}
+
+        async fn request_input(
+            &self,
+            _prompt: &str,
+            _options: Vec<InputOption>,
+            _initial_content: Option<String>,
+        ) -> anyhow::Result<InputResponse> {
+            Ok(InputResponse::Text("pass".to_string()))
+        }
+
+        async fn show_progress(&self, _task_id: String, _progress: crate::interaction::ProgressInfo) {}
+
+        async fn submit_response(&self, _request_id: String, _response: String) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The HITL tools resolve the backend through a process-wide slot. If a
+    /// stage never registers one, every call fails with "InteractiveBackend not
+    /// set" and the actor's mandatory review step is silently skipped.
+    #[tokio::test]
+    async fn registered_backend_is_visible_to_hitl_tools() {
+        let backend: Arc<dyn InteractiveBackend + Send + Sync> = Arc::new(SilentBackend);
+        set_interaction_backend(backend.clone());
+
+        let resolved = get_interaction_backend().expect("backend must be registered");
+        assert!(
+            Arc::ptr_eq(&resolved, &backend),
+            "the registered backend must be the one the tools resolve"
+        );
+
+        let response = resolved
+            .request_input("review", Vec::new(), None)
+            .await
+            .expect("request_input must succeed");
+        assert!(matches!(response, InputResponse::Text(_)));
+    }
+}
+
 /// review_and_edit_content
 /// - Shows content to user
 /// - Lets user choose: edit, pass, or provide feedback

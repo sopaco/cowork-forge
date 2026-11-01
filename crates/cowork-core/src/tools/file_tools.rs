@@ -13,6 +13,22 @@ use crate::persistence::IterationStore;
 use crate::persistence::get_iteration_id;
 
 // ============================================================================
+// Output budgets
+// ============================================================================
+
+/// Lines returned when `read_file` is called without an explicit `limit`.
+///
+/// Comfortably above a typical source file, far below a generated bundle. When
+/// this trips, the caller is told which lines it got and how to page.
+const DEFAULT_READ_MAX_LINES: usize = 2_000;
+
+/// Hard character cap for a single `read_file` result (~60k chars ≈ 15k tokens).
+const MAX_READ_CHARS: usize = 60_000;
+
+/// Maximum paths returned by one `list_files` call.
+const LIST_FILES_MAX_ENTRIES: usize = 1_000;
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 
@@ -37,7 +53,7 @@ pub fn strip_unc_prefix(path: &Path) -> PathBuf {
 /// 1. Must be relative path (no absolute paths like /tmp, C:\)
 /// 2. Must not escape workspace directory (no ..)
 /// 3. Must be within the provided workspace directory
-fn validate_path_security_within_workspace(
+pub(crate) fn validate_path_security_within_workspace(
     path: &str,
     workspace_dir: &Path,
 ) -> Result<PathBuf, String> {
@@ -209,6 +225,14 @@ impl Tool for ListFilesTool {
 
         let mut files = Vec::new();
         let mut directories = Vec::new();
+        let mut truncated = false;
+
+        // Cap the listing: a recursive listing of a real project easily runs to
+        // thousands of paths, which is noise in the context window. The caller
+        // can narrow the path or use glob to be specific.
+        fn budget_left(files: &[String], dirs: &[String]) -> bool {
+            files.len() + dirs.len() < LIST_FILES_MAX_ENTRIES
+        }
 
         if recursive {
             // Recursive listing with max depth
@@ -227,6 +251,11 @@ impl Tool for ListFilesTool {
                 })
                 .filter_map(|e| e.ok())
             {
+                if !budget_left(&files, &directories) {
+                    truncated = true;
+                    break;
+                }
+
                 // Convert to relative path (relative to workspace)
                 // Strip UNC prefixes for reliable comparison
                 let entry_path = entry.path();
@@ -257,6 +286,11 @@ impl Tool for ListFilesTool {
             })?;
 
             for entry in entries {
+                if !budget_left(&files, &directories) {
+                    truncated = true;
+                    break;
+                }
+
                 let entry = entry.map_err(|e| adk_core::AdkError::tool(e.to_string()))?;
 
                 // Skip hidden at top-level
@@ -296,6 +330,15 @@ impl Tool for ListFilesTool {
             "directories": directories,
             "total_files": files.len(),
             "total_directories": directories.len(),
+            "truncated": truncated,
+            "hint": if truncated {
+                format!(
+                    "Listing stopped after {} entries. Narrow the path, lower max_depth, or use glob(path=\"...\", pattern=\"...\") to search.",
+                    LIST_FILES_MAX_ENTRIES
+                )
+            } else {
+                String::new()
+            },
             "workspace": workspace_dir.to_string_lossy().to_string()
         }))
     }
@@ -345,7 +388,8 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read the contents of a file. \
+        "Read the contents of a file. Supports pagination for large files via \
+         `offset` (1-based start line) and `limit` (number of lines). \
          SECURITY: Only works within current directory."
     }
 
@@ -356,6 +400,14 @@ impl Tool for ReadFileTool {
                 "path": {
                     "type": "string",
                     "description": "File path to read (must be relative path within current directory)"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "1-based line number to start reading from (default: 1)"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of lines to return (default: all remaining lines)"
                 }
             },
             "required": ["path"]
@@ -399,13 +451,76 @@ impl Tool for ReadFileTool {
         }
 
         match fs::read_to_string(&full_path) {
-            Ok(content) => Ok(json!({
-                "status": "success",
-                "path": path,
-                "workspace_path": full_path.to_string_lossy().to_string(),
-                "content": content,
-                "workspace": workspace_dir.to_string_lossy().to_string()
-            })),
+            Ok(content) => {
+                let total_lines = content.lines().count();
+                let total_chars = content.chars().count();
+
+                let offset = args
+                    .get("offset")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+
+                // A "read the whole file" call on a generated bundle, a lockfile
+                // or a minified asset can be megabytes. That is not context, it
+                // is noise: it evicts the actual task and can exceed the model's
+                // window. Cap the default read and tell the caller how to page.
+                let (body, start_line, end_line, truncated) = match limit {
+                    None if offset == 1 && total_chars <= MAX_READ_CHARS && total_lines <= DEFAULT_READ_MAX_LINES => {
+                        (content.clone(), 1, total_lines, false)
+                    }
+                    _ => {
+                        let start_idx = offset.saturating_sub(1).min(total_lines);
+                        let end_idx = match limit {
+                            Some(l) => (start_idx + l).min(total_lines),
+                            None => (start_idx + DEFAULT_READ_MAX_LINES).min(total_lines),
+                        };
+
+                        let slice: Vec<&str> = content
+                            .lines()
+                            .skip(start_idx)
+                            .take(end_idx.saturating_sub(start_idx))
+                            .collect();
+
+                        let joined = slice.join("\n");
+                        let (capped, char_truncated) =
+                            super::truncate_tool_output(&joined, MAX_READ_CHARS, MAX_READ_CHARS / 4);
+
+                        (
+                            capped,
+                            start_idx + 1,
+                            end_idx,
+                            end_idx < total_lines || char_truncated,
+                        )
+                    }
+                };
+
+                Ok(json!({
+                    "status": "success",
+                    "path": path,
+                    "workspace_path": full_path.to_string_lossy().to_string(),
+                    "content": body,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "total_lines": total_lines,
+                    "total_chars": total_chars,
+                    "truncated": truncated,
+                    "hint": if truncated {
+                        format!(
+                            "Only lines {}-{} of {} are shown. Call read_file again with offset/limit to read the rest, or use grep to locate the relevant section.",
+                            start_line, end_line, total_lines
+                        )
+                    } else {
+                        String::new()
+                    },
+                    "workspace": workspace_dir.to_string_lossy().to_string()
+                }))
+            }
             Err(e) => Ok(json!({
                 "status": "error",
                 "message": format!("Failed to read file: {}", e)
@@ -532,36 +647,350 @@ impl Tool for WriteFileTool {
 }
 
 // ============================================================================
+// EditFileTool - surgical string replacement (avoid full-file rewrites)
+// ============================================================================
+
+/// Count non-overlapping occurrences of `needle` in `haystack`
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack.matches(needle).count()
+}
+
+/// 1-based line numbers where `needle` starts
+fn find_occurrence_lines(haystack: &str, needle: &str, limit: usize) -> Vec<usize> {
+    let mut lines = Vec::new();
+    let mut search_from = 0usize;
+
+    while search_from <= haystack.len() {
+        let Some(idx) = haystack[search_from..].find(needle) else {
+            break;
+        };
+        let absolute = search_from + idx;
+        let line_no = haystack[..absolute].matches('\n').count() + 1;
+        lines.push(line_no);
+        if lines.len() >= limit {
+            break;
+        }
+        search_from = absolute + needle.len().max(1);
+    }
+
+    lines
+}
+
+/// Find lines that contain the first non-empty line of `old_string` (trimmed).
+/// Used to give the model a concrete anchor when exact matching fails.
+fn find_anchor_lines(content: &str, old_string: &str, limit: usize) -> Vec<(usize, String)> {
+    let anchor = old_string
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+
+    if anchor.is_empty() {
+        return Vec::new();
+    }
+
+    content
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(anchor))
+        .take(limit)
+        .map(|(i, line)| (i + 1, line.trim().to_string()))
+        .collect()
+}
+
+pub struct EditFileTool;
+
+#[async_trait]
+impl Tool for EditFileTool {
+    fn name(&self) -> &str {
+        "edit_file"
+    }
+
+    fn description(&self) -> &str {
+        "Replace an exact string inside an existing file. This is the PREFERRED way to \
+         modify code: it sends only the changed fragment instead of the whole file, which \
+         is cheaper and avoids accidentally dropping unrelated code. \
+         `old_string` must match the file content EXACTLY (including indentation) and must \
+         be unique in the file — include a few surrounding lines to disambiguate. \
+         Set `replace_all` to true to replace every occurrence instead. \
+         Prefer this over `write_file` for any edit to an existing file."
+    }
+
+    fn parameters_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path to edit (relative to workspace)"
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": "Exact text to replace, including original indentation. Must be unique unless replace_all is true."
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Replacement text. Use an empty string to delete the matched text."
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence instead of requiring uniqueness (default: false)"
+                }
+            },
+            "required": ["path", "old_string", "new_string"]
+        }))
+    }
+
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
+        let path = get_required_string_param(&args, "path")?;
+        let old_string = get_required_string_param(&args, "old_string")?;
+        let new_string = get_required_string_param(&args, "new_string")?;
+        let replace_all = args
+            .get("replace_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        super::notify_tool_call("edit_file", &json!({"path": path}));
+
+        if old_string.is_empty() {
+            return Ok(json!({
+                "status": "error",
+                "message": "old_string must not be empty. For new files use write_file; to insert text, anchor on existing surrounding lines."
+            }));
+        }
+
+        if old_string == new_string {
+            return Ok(json!({
+                "status": "error",
+                "message": "old_string and new_string are identical — nothing to change."
+            }));
+        }
+
+        let workspace_dir = super::current_workspace_dir()?;
+
+        let safe_path = match validate_path_security_within_workspace(path, &workspace_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(json!({
+                    "status": "security_error",
+                    "message": e
+                }));
+            }
+        };
+
+        let full_path = workspace_dir.join(&safe_path);
+
+        if !full_path.exists() {
+            return Ok(json!({
+                "status": "error",
+                "message": format!(
+                    "File not found: {}. Use list_files / glob to locate it, or write_file to create it.",
+                    path
+                )
+            }));
+        }
+
+        let original = match fs::read_to_string(&full_path) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(json!({
+                    "status": "error",
+                    "message": format!("Failed to read {}: {}", path, e)
+                }));
+            }
+        };
+
+        let occurrences = count_occurrences(&original, old_string);
+
+        if occurrences == 0 {
+            let anchors = find_anchor_lines(&original, old_string, 3);
+            let hint = if anchors.is_empty() {
+                "No line in the file resembles the start of old_string; re-read the file and copy the exact text.".to_string()
+            } else {
+                format!(
+                    "Closest matching lines: {}. Re-read those lines and copy them verbatim (indentation included).",
+                    anchors
+                        .iter()
+                        .map(|(n, t)| format!("L{}: {}", n, t))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                )
+            };
+            return Ok(json!({
+                "status": "no_match",
+                "path": path,
+                "message": format!(
+                    "old_string was not found in {}. {}. Do NOT fall back to rewriting the whole file blindly — read the file first.",
+                    path, hint
+                )
+            }));
+        }
+
+        if occurrences > 1 && !replace_all {
+            let lines = find_occurrence_lines(&original, old_string, 20);
+            return Ok(json!({
+                "status": "ambiguous_match",
+                "path": path,
+                "occurrences": occurrences,
+                "lines": lines,
+                "message": format!(
+                    "old_string appears {} times in {} (lines {:?}). Add surrounding context to make it unique, or set replace_all=true.",
+                    occurrences, path, lines
+                )
+            }));
+        }
+
+        let updated = if replace_all {
+            original.replace(old_string, new_string)
+        } else {
+            original.replacen(old_string, new_string, 1)
+        };
+
+        let replacements = if replace_all { occurrences } else { 1 };
+
+        if let Err(e) = fs::write(&full_path, &updated) {
+            super::notify_tool_result(
+                "edit_file",
+                &Err(adk_core::AdkError::tool("write failed".to_string())),
+            );
+            return Ok(json!({
+                "status": "error",
+                "message": format!("Failed to write {}: {}", path, e)
+            }));
+        }
+
+        super::notify_tool_result("edit_file", &Ok(json!({"status": "success"})));
+
+        println!(
+            "✏️  Editing file: {} ({} replacement{})",
+            path,
+            replacements,
+            if replacements == 1 { "" } else { "s" }
+        );
+
+        Ok(json!({
+            "status": "success",
+            "path": path,
+            "replacements": replacements,
+            "lines_before": original.lines().count(),
+            "lines_after": updated.lines().count()
+        }))
+    }
+}
+
+// ============================================================================
 // RunCommandTool with blocking detection
 // ============================================================================
 
 pub struct RunCommandTool;
 
-/// Detect if a command is a long-running service that would block execution
+/// Default command timeout. Builds on a cold cache routinely exceed 30s, and a
+/// timeout that is too aggressive makes the agent believe its code is broken.
+const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
+
+/// Upper bound for a caller-supplied timeout.
+const MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
+
+/// Per-stream character budget returned to the model.
+const MAX_COMMAND_OUTPUT_CHARS: usize = 8000;
+
+/// Portion of the budget reserved for the tail (where errors live).
+const COMMAND_OUTPUT_TAIL_CHARS: usize = 3000;
+
+/// Split a shell command into tokens, dropping quotes and shell separators.
+fn tokenize_command(command: &str) -> Vec<String> {
+    command
+        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches(|c| c == '"' || c == '\'').to_string())
+        .collect()
+}
+
+/// Match a whole token sequence, so `vitest run` does NOT match `vite`.
+fn contains_token_sequence(tokens: &[String], pattern: &str) -> bool {
+    let expected: Vec<&str> = pattern.split_whitespace().collect();
+    if expected.is_empty() || expected.len() > tokens.len() {
+        return false;
+    }
+
+    tokens.windows(expected.len()).any(|window| {
+        window
+            .iter()
+            .zip(&expected)
+            .all(|(actual, wanted)| actual == wanted)
+    })
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::*;
+
+    #[test]
+    fn test_vitest_is_not_blocking() {
+        assert!(!is_blocking_service_command("npx vitest run"));
+        assert!(!is_blocking_service_command("npm test -- --run"));
+    }
+
+    #[test]
+    fn test_cargo_run_is_allowed() {
+        // `cargo run` is how a Rust CLI gets exercised; the timeout guards it.
+        assert!(!is_blocking_service_command("cargo run -- --help"));
+        assert!(!is_blocking_service_command("cargo build"));
+    }
+
+    #[test]
+    fn test_dev_servers_are_blocked() {
+        assert!(is_blocking_service_command("npm run dev"));
+        assert!(is_blocking_service_command("pnpm dev --host"));
+        assert!(is_blocking_service_command("python -m http.server 8080"));
+        assert!(is_blocking_service_command("uvicorn app:main"));
+    }
+
+    #[test]
+    fn test_token_matching_avoids_substring_false_positives() {
+        // "vite" used to match "vitest"; token matching fixes that.
+        assert!(!contains_token_sequence(&tokenize_command("npx vitest"), "vite"));
+        assert!(contains_token_sequence(&tokenize_command("npx vite dev"), "vite dev"));
+    }
+}
+
+/// Detect if a command is a long-running service that would block execution.
+///
+/// Matching is token-based on purpose: the previous substring matching rejected
+/// `vitest` (contains "vite") and `cargo run` (a legitimate way to exercise a
+/// CLI), which pushed the agent away from verifying its own work.
 fn is_blocking_service_command(command: &str) -> bool {
-    let blocking_patterns = vec![
-        "http.server", // python -m http.server
-        "npm run dev", // npm dev server
-        "npm start",   // npm start
+    const BLOCKING_SEQUENCES: &[&str] = &[
+        "npm run dev",
+        "npm start",
         "yarn dev",
         "yarn start",
         "pnpm dev",
         "pnpm start",
-        "uvicorn",  // Python ASGI server
-        "gunicorn", // Python WSGI server
+        "bun dev",
+        "bun start",
+        "python -m http.server",
+        "http-server",
+        "uvicorn",
+        "gunicorn",
         "flask run",
         "django runserver",
+        "manage.py runserver",
         "rails server",
-        "cargo run", // Might be a server
-        "serve",     // serve package
         "webpack-dev-server",
-        "vite",
         "next dev",
+        "nuxt dev",
+        "astro dev",
+        "php -S",
     ];
 
-    blocking_patterns
+    let tokens = tokenize_command(command);
+    BLOCKING_SEQUENCES
         .iter()
-        .any(|pattern| command.contains(pattern))
+        .any(|pattern| contains_token_sequence(&tokens, pattern))
 }
 
 #[async_trait]
@@ -571,10 +1000,10 @@ impl Tool for RunCommandTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command and return the output. \
-         WARNING: This tool will REJECT commands that start long-running services \
-         (like http.server, npm dev, etc.) as they would block execution. \
-         Use this for: building, testing, linting - NOT for starting servers."
+        "Execute a shell command inside the iteration workspace and return its output. \
+         Use this for building, testing, and inspecting the project (e.g. 'cargo build', \
+         'npm run build', 'cargo test --lib'). Long-running dev servers are rejected — \
+         run one-off build/verify commands instead. Output is truncated head+tail."
     }
 
     fn parameters_schema(&self) -> Option<Value> {
@@ -583,7 +1012,11 @@ impl Tool for RunCommandTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to execute (must not be a blocking service command)"
+                    "description": "Shell command to execute (must not start a long-running service)"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "Timeout in seconds (default: 120, max: 1800). Raise it for cold builds."
                 }
             },
             "required": ["command"]
@@ -598,58 +1031,73 @@ impl Tool for RunCommandTool {
             return Ok(json!({
                 "status": "rejected",
                 "message": format!(
-                    "BLOCKED: This command appears to start a long-running service: '{}'. \
-                     Starting services would block the agent. \
-                     If you need to verify the code works, just create the files - don't start servers.",
+                    "BLOCKED: This command starts a long-running service: '{}'. \
+                     Starting a server would block the agent until timeout. \
+                     To verify your work, run a one-off build or test command instead \
+                     (e.g. 'cargo build', 'npm run build', 'cargo test').",
                     command
                 )
             }));
         }
 
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+            .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+
         // Get iteration workspace path
-        let iteration_id = get_iteration_id().ok_or_else(|| {
-            adk_core::AdkError::tool(
-                "Iteration ID not set. Cannot run command without an active iteration.".to_string(),
-            )
-        })?;
+        let workspace_dir = super::current_workspace_dir()?;
 
-        let iteration_store = IterationStore::new();
-        let workspace_dir = iteration_store.workspace_path(&iteration_id).map_err(|e| {
-            adk_core::AdkError::tool(format!("Failed to get workspace path: {}", e))
-        })?;
-
-        // Execute command with timeout in workspace directory
         #[cfg(target_os = "windows")]
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::process::Command::new("cmd")
-                .args(["/C", command])
-                .current_dir(&workspace_dir)
-                .output(),
-        )
-        .await;
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", command]);
+            c
+        };
 
         #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(command);
+            c
+        };
+
+        cmd.current_dir(&workspace_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
         let output = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(&workspace_dir)
-                .output(),
+            std::time::Duration::from_secs(timeout_secs),
+            cmd.output(),
         )
         .await;
 
         match output {
             Ok(Ok(output)) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+                let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr_raw = String::from_utf8_lossy(&output.stderr).to_string();
+
+                let (stdout, stdout_truncated) = super::truncate_tool_output(
+                    &stdout_raw,
+                    MAX_COMMAND_OUTPUT_CHARS,
+                    COMMAND_OUTPUT_TAIL_CHARS,
+                );
+                let (stderr, stderr_truncated) = super::truncate_tool_output(
+                    &stderr_raw,
+                    MAX_COMMAND_OUTPUT_CHARS,
+                    COMMAND_OUTPUT_TAIL_CHARS,
+                );
 
                 Ok(json!({
                     "status": if output.status.success() { "success" } else { "failed" },
                     "exit_code": output.status.code(),
                     "stdout": stdout,
                     "stderr": stderr,
+                    "stdout_truncated": stdout_truncated,
+                    "stderr_truncated": stderr_truncated,
                     "workspace": workspace_dir.to_string_lossy().to_string()
                 }))
             }
@@ -659,7 +1107,13 @@ impl Tool for RunCommandTool {
             })),
             Err(_) => Ok(json!({
                 "status": "timeout",
-                "message": "Command execution timeout (30s limit)"
+                "timeout_secs": timeout_secs,
+                "message": format!(
+                    "Command exceeded {}s and was killed. If this is a legitimate long build, \
+                     retry with a larger timeout_secs (max {}). If it never terminates, it is \
+                     probably a dev server — do not start servers to verify work.",
+                    timeout_secs, MAX_COMMAND_TIMEOUT_SECS
+                )
             })),
         }
     }

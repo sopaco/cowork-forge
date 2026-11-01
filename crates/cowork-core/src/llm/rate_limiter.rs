@@ -10,9 +10,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration, Instant};
 
-/// Default configuration for rate limiting
-const DEFAULT_MAX_BURST: u32 = 5;           // Allow up to 5 burst requests
-const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 30; // 30 requests per minute
+// Shared with `create_llm_client` so the limiter and its caller cannot drift
+// apart: a hard-coded 30 req/min here silently added ~2s of idle time to every
+// call in a long tool loop, no matter what the user configured.
+use crate::llm::config::{DEFAULT_MAX_BURST, DEFAULT_RATE_LIMIT_PER_MINUTE};
 
 /// Token bucket state
 struct TokenBucketState {
@@ -67,7 +68,8 @@ impl TokenBucketRateLimiter {
         }
     }
 
-    /// Create with default configuration (5 burst, 30 req/min)
+    /// Create with the configured defaults (see `DEFAULT_MAX_BURST` /
+    /// `DEFAULT_RATE_LIMIT_PER_MINUTE`).
     pub fn with_defaults(inner: Arc<dyn Llm>) -> Self {
         Self::new(inner, DEFAULT_MAX_BURST, DEFAULT_RATE_LIMIT_PER_MINUTE)
     }

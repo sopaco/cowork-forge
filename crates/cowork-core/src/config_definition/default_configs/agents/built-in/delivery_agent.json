@@ -13,6 +13,12 @@
       "tool_id": "read_file"
     },
     {
+      "tool_id": "grep"
+    },
+    {
+      "tool_id": "glob"
+    },
+    {
       "tool_id": "list_files"
     },
     {
@@ -31,6 +37,6 @@
   "model": {
     "temperature": 0.5
   },
-  "include_contents": "none",
+  "include_contents": "default",
   "tags": ["built-in", "delivery", "deployment"]
 }

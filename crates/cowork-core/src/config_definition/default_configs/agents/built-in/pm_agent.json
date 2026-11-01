@@ -22,6 +22,12 @@
       "tool_id": "read_file"
     },
     {
+      "tool_id": "grep"
+    },
+    {
+      "tool_id": "glob"
+    },
+    {
       "tool_id": "list_files"
     },
     {

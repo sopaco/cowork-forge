@@ -37,7 +37,13 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             model_id: None,
-            temperature: Some(0.7),
+            // `None` means "let the provider decide" rather than a baked-in 0.7.
+            //
+            // The value is now actually sent to the model (it used to be parsed
+            // and ignored), so the default has to be honest: an agent that does
+            // not state a temperature must not silently inherit one from here.
+            // Every built-in agent config states its own value explicitly.
+            temperature: None,
             max_tokens: None,
             top_p: None,
         }

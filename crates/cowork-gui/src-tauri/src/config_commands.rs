@@ -848,6 +848,25 @@ pub async fn gui_get_available_tools() -> Result<Vec<ToolInfo>, String> {
             category: "File".to_string(),
             description: "Read a file with intelligent truncation for large files".to_string(),
         },
+        ToolInfo {
+            id: "edit_file".to_string(),
+            name: "Edit File".to_string(),
+            category: "File".to_string(),
+            description: "Replace an exact snippet in an existing file (preferred over full rewrites)"
+                .to_string(),
+        },
+        ToolInfo {
+            id: "grep".to_string(),
+            name: "Grep".to_string(),
+            category: "File".to_string(),
+            description: "Search file contents by regex and return path:line matches".to_string(),
+        },
+        ToolInfo {
+            id: "glob".to_string(),
+            name: "Glob".to_string(),
+            category: "File".to_string(),
+            description: "Find files by path pattern, e.g. **/*.rs".to_string(),
+        },
         // Document tools (Project Iteration Files)
         ToolInfo {
             id: "load_idea".to_string(),

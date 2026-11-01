@@ -1157,6 +1157,7 @@ dependencies = [
  "dialoguer",
  "dirs 5.0.1",
  "futures",
+ "globset",
  "ignore",
  "include_dir",
  "lazy_static",

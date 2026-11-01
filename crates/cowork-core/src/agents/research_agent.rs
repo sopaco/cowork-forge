@@ -16,8 +16,8 @@ use crate::instructions::{
 };
 use crate::tools::idea_tools::{parse_proposals, PROPOSE_IDEAS_TOOL_NAME};
 use crate::tools::{
-    ListFilesTool, ProposeIdeasTool, QueryMemoryTool, ReadFileTool, ReadFileWithLimitTool,
-    UpdateIdeaTool,
+    GlobTool, GrepTool, ListFilesTool, ProposeIdeasTool, QueryMemoryTool, ReadFileTool,
+    ReadFileWithLimitTool, UpdateIdeaTool,
 };
 
 /// 规划 Agent 的执行结果。
@@ -70,6 +70,8 @@ pub fn planner_builtin_tools(iteration_id: &str) -> Vec<Arc<dyn Tool>> {
         Arc::new(ListFilesTool),
         Arc::new(ReadFileTool),
         Arc::new(ReadFileWithLimitTool::new(10)),
+        Arc::new(GrepTool),
+        Arc::new(GlobTool),
         Arc::new(QueryMemoryTool::new(iteration_id.to_string())),
     ]
 }
@@ -209,7 +211,12 @@ pub async fn run_autonomous_planner_bounded(
 
     let content = Content::new("user").with_text(prompt);
     let ctx = PipelineContext::new(project, scratch_iteration, workspace_path);
-    let invocation_ctx = Arc::new(SimpleInvocationContext::new(&ctx, &content, agent.clone()));
+    let invocation_ctx = Arc::new(SimpleInvocationContext::new_ephemeral(
+        &ctx,
+        &content,
+        agent.clone(),
+        "research",
+    ));
 
     let mut stream = agent
         .run(invocation_ctx)
@@ -343,8 +350,10 @@ mod tests {
         assert!(names.contains(&"read_file_with_limit".to_string()));
         assert!(names.contains(&"list_files".to_string()));
         assert!(names.contains(&"read_file".to_string()));
+        assert!(names.contains(&"grep".to_string()));
+        assert!(names.contains(&"glob".to_string()));
         assert!(names.contains(&"query_memory".to_string()));
-        assert_eq!(names.len(), 6, "工具数量变了就要同步更新这条断言: {names:?}");
+        assert_eq!(names.len(), 8, "工具数量变了就要同步更新这条断言: {names:?}");
     }
 
     #[test]

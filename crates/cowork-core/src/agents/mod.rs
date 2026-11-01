@@ -318,10 +318,11 @@ pub async fn execute_pm_agent_message_streaming(
     let ctx = PipelineContext::new(project, iteration, workspace_path);
 
     // Create invocation context
-    let invocation_ctx = StdArc::new(SimpleInvocationContext::new(
+    let invocation_ctx = StdArc::new(SimpleInvocationContext::new_ephemeral(
         &ctx,
         &content,
         pm_agent.clone(),
+        "pm",
     ));
 
     // Execute agent

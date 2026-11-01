@@ -213,8 +213,14 @@ pub async fn gui_execute_iteration(
         match executor.execute(&mut project, &iteration_id_clone, None, Some(model)).await {
             Ok(_) => {
                 crate::tray::set_working(false);
-                let _ = window_clone.emit("iteration_completed", iteration_id_clone);
-                crate::commands::autonomy::notify_iteration_finished();
+                // A cancelled stage pauses the iteration and returns Ok, so the
+                // completion event would be a lie. Report the stop as a stop.
+                if cowork_core::cancellation::is_cancelled() {
+                    let _ = window_clone.emit("iteration_cancelled", iteration_id_clone);
+                } else {
+                    let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                    crate::commands::autonomy::notify_iteration_finished();
+                }
             }
             Err(e) => {
                 crate::tray::set_working(false);
@@ -223,6 +229,19 @@ pub async fn gui_execute_iteration(
         }
     });
 
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn gui_cancel_iteration(window: Window) -> Result<(), String> {
+    // Cooperative stop: agents poll this flag at every model turn, stream chunk
+    // and tool dispatch (ADK's `is_cancelled` contract), so the run ends within
+    // one step and keeps whatever it already wrote. The pipeline pauses the
+    // iteration instead of failing it, so the user can resume later.
+    cowork_core::cancellation::request_cancel("stopped by user");
+    tracing::info!("[GUI] Cancellation requested by user");
+
+    let _ = window.emit("iteration_cancelling", ());
     Ok(())
 }
 
@@ -265,8 +284,12 @@ pub async fn gui_continue_iteration(
             Ok(_) => {
                 crate::tray::set_working(false);
                 tracing::info!("[GUI] continue_iteration completed successfully");
-                let _ = window_clone.emit("iteration_completed", iteration_id_clone);
-                crate::commands::autonomy::notify_iteration_finished();
+                if cowork_core::cancellation::is_cancelled() {
+                    let _ = window_clone.emit("iteration_cancelled", iteration_id_clone);
+                } else {
+                    let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                    crate::commands::autonomy::notify_iteration_finished();
+                }
             }
             Err(e) => {
                 crate::tray::set_working(false);
@@ -318,8 +341,12 @@ pub async fn gui_retry_iteration(
             Ok(_) => {
                 crate::tray::set_working(false);
                 tracing::info!("[GUI] retry_iteration completed successfully");
-                let _ = window_clone.emit("iteration_completed", iteration_id_clone);
-                crate::commands::autonomy::notify_iteration_finished();
+                if cowork_core::cancellation::is_cancelled() {
+                    let _ = window_clone.emit("iteration_cancelled", iteration_id_clone);
+                } else {
+                    let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                    crate::commands::autonomy::notify_iteration_finished();
+                }
             }
             Err(e) => {
                 crate::tray::set_working(false);

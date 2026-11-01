@@ -8,6 +8,7 @@ import {
 	EyeOutlined,
 	PlayCircleOutlined,
 	ReloadOutlined,
+	StopOutlined,
 	MessageOutlined,
 	AppstoreOutlined,
 	DatabaseOutlined,
@@ -85,7 +86,15 @@ function App() {
 	// Custom hooks
 	useAppEvents(userInput, setUserInput);
 	const { handlePMSendMessage, handlePMAction } = usePMAgent();
-	const { handleSelectIteration, handleExecuteIteration, handleOpenProjectFolder, handleOpenIterationFolder, handleCommandSelect } = useIterationActions();
+	const {
+		handleSelectIteration,
+		handleExecuteIteration,
+		handleCancelIteration,
+		isCancelling,
+		handleOpenProjectFolder,
+		handleOpenIterationFolder,
+		handleCommandSelect
+	} = useIterationActions();
 	const {
 		inputRequest: chatInputRequest,
 		handleSendUserMessage,
@@ -102,6 +111,14 @@ function App() {
 		if (status === 'completed') return 'pm_agent';
 		if (isProcessing || status === 'running') return 'pipeline';
 		return 'pipeline';
+	}, [currentIteration, isProcessing]);
+
+	// A pipeline only counts as stoppable while it is actually working: either the
+	// backend holds the iteration lock (`isProcessing`) or a run is in flight that
+	// this window did not start (e.g. after a reload).
+	const isIterationRunning = useMemo(() => {
+		if (!currentIteration) return false;
+		return isProcessing || currentIteration.status.toLowerCase() === 'running';
 	}, [currentIteration, isProcessing]);
 
 	// Load PM welcome message when entering PM agent mode
@@ -332,21 +349,27 @@ function App() {
 					{currentIteration && (
 						<>
 							<StatusBadge status={currentIteration.status} />
-							{(currentIteration.status === 'Draft' || currentIteration.status === 'Paused') && (
-								<Button
-									type="primary"
-									icon={
-										currentIteration.status === 'Draft' ? (
-											<PlayCircleOutlined />
-										) : (
-											<ReloadOutlined />
-										)
-									}
-									onClick={handleExecuteIteration}
-									loading={isProcessing}
-								>
-									{currentIteration.status === 'Draft' ? 'Start Iteration' : 'Continue'}
+							{isIterationRunning ? (
+								<Button danger icon={<StopOutlined />} onClick={handleCancelIteration} loading={isCancelling}>
+									{isCancelling ? 'Stopping' : 'Stop'}
 								</Button>
+							) : (
+								(currentIteration.status === 'Draft' || currentIteration.status === 'Paused') && (
+									<Button
+										type="primary"
+										icon={
+											currentIteration.status === 'Draft' ? (
+												<PlayCircleOutlined />
+											) : (
+												<ReloadOutlined />
+											)
+										}
+										onClick={handleExecuteIteration}
+										loading={isProcessing}
+									>
+										{currentIteration.status === 'Draft' ? 'Start Iteration' : 'Continue'}
+									</Button>
+								)
 							)}
 						</>
 					)}

@@ -551,6 +551,11 @@ Cowork Forge 使用 `config.toml` 文件进行配置。在项目目录中创建�
 api_base_url = "https://api.openai.com/v1"
 api_key = "sk-your-openai-api-key"
 model_name = "gpt-5"
+# 可选：客户端限流（默认 60 req/min，突发 10；设为 0 关闭客户端限流）
+# rate_limit_per_minute = 60
+# max_burst = 10
+# 可选：单次请求超时秒数（默认 600）
+# request_timeout_secs = 600
 
 # 可选：嵌入配置
 [embedding]
@@ -558,6 +563,15 @@ api_base_url = "https://your-embedding-api.com/v1"
 api_key = "your-embedding-api-key"
 model_name = "text-embedding-ada-002"
 ```
+
+单个阶段（stage）默认最多运行 3600 秒。超时后不是强杀进程，而是在下一个安全边界（下一轮对话 / 下一段流式输出 / 下一次工具调用前）协作式中止，迭代保存为 `Paused`，可随时继续：
+
+```sh
+# 自定义单阶段时间预算（秒），设为 0 关闭
+COWORK_STAGE_TIMEOUT_SECS=1800 cowork continue
+```
+
+GUI 顶部的 **Stop** 按钮与 CLI 的 **第一次 Ctrl+C** 走同一条协作式取消通道；连按两次 Ctrl+C 才是立即退出。
 
 # 🚀 使用指南
 

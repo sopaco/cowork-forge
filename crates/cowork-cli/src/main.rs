@@ -130,6 +130,14 @@ async fn main() -> Result<()> {
     // Dispatch to command handlers
     match cli.command {
         Commands::Iter { title, description, base, inherit } => {
+            // A previous run may have been killed mid-flight; `cowork continue`
+            // refuses anything that is not Paused, so a `Running` marker left on
+            // disk would dead-end the iteration.
+            if let Ok(healed) = cowork_core::persistence::IterationStore::new().heal_stale_running()
+                && !healed.is_empty()
+            {
+                println!("Recovered {} iteration(s) left running by an interrupted run.", healed.len());
+            }
             commands::iter(title, description, base, inherit).await?
         }
         Commands::List { all } => {
@@ -139,6 +147,11 @@ async fn main() -> Result<()> {
             commands::show(iteration_id).await?
         }
         Commands::Continue { iteration_id } => {
+            if let Ok(healed) = cowork_core::persistence::IterationStore::new().heal_stale_running()
+                && !healed.is_empty()
+            {
+                println!("Recovered {} iteration(s) left running by an interrupted run.", healed.len());
+            }
             commands::continue_iteration(iteration_id).await?
         }
         Commands::Init { name } => {

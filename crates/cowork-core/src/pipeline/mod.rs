@@ -10,10 +10,12 @@ use crate::interaction::InteractiveBackend;
 pub mod executor;
 pub mod stages;
 pub mod stage_executor;
+pub mod stage_session;
 
 pub use executor::*;
 pub use stages::*;
 pub use stage_executor::*;
+pub use stage_session::StageSession;
 
 static GOTO_STAGE_SIGNAL: LazyLock<Mutex<Option<(String, String)>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -45,6 +47,9 @@ pub enum StageResult {
     Paused,                  // Waiting for human confirmation
     NeedsRevision(String),   // Needs revision with feedback
     GotoStage(String, String), // (target_stage, reason) - Jump to another stage and continue from there
+    /// Stopped on request (user stop or stage watchdog). Distinct from
+    /// `Failed`: nothing is wrong with the work, it just did not finish.
+    Cancelled(String),
 }
 
 /// Pipeline context for stage execution

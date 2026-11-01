@@ -96,7 +96,9 @@ pub async fn check_artifact_exists(stage_name: &str, workspace: &std::path::Path
         "prd" => "prd.md",
         "design" => "design.md",
         "plan" => "plan.md",
-        "coding" => return true, // Coding stage doesn't have a single artifact file
+        // Code stages have no single artifact file: the deliverable is the code
+        // itself, so a non-empty workspace is the only honest proof of work.
+        "coding" => return workspace_has_content(workspace),
         "check" => "check_report.md",
         "delivery" => "delivery_report.md",
         _ => return false,
@@ -112,6 +114,54 @@ pub async fn check_artifact_exists(stage_name: &str, workspace: &std::path::Path
         Ok(content) => !content.trim().is_empty(),
         Err(_) => false,
     }
+}
+
+/// Directories that never count as agent output.
+const WORKSPACE_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".cowork",
+    ".cowork-v2",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    "coverage",
+];
+
+/// True when the workspace holds at least one non-empty file the agent could
+/// have produced. Used as the completion criterion for code stages.
+fn workspace_has_content(workspace: &std::path::Path) -> bool {
+    if !workspace.exists() {
+        return false;
+    }
+
+    walkdir::WalkDir::new(workspace)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            entry
+                .file_name()
+                .to_str()
+                .map(|name| !WORKSPACE_IGNORED_DIRS.contains(&name))
+                .unwrap_or(true)
+        })
+        .filter_map(|e| e.ok())
+        .any(|entry| {
+            entry.file_type().is_file()
+                && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        })
 }
 
 /// Copy all files from source to destination
@@ -232,11 +282,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_artifact_exists_coding_stage() {
+    async fn test_check_artifact_exists_coding_stage_requires_files() {
         let temp_dir = TempDir::new().unwrap();
-        // Coding stage always returns true (no single artifact file)
-        let exists = check_artifact_exists("coding", temp_dir.path()).await;
-        assert!(exists);
+        // Empty workspace → no evidence of work
+        assert!(!check_artifact_exists("coding", temp_dir.path()).await);
+
+        let mut file = std::fs::File::create(temp_dir.path().join("main.rs")).unwrap();
+        file.write_all(b"fn main() {}").unwrap();
+        drop(file);
+
+        // Non-empty workspace → code stage counts as produced
+        assert!(check_artifact_exists("coding", temp_dir.path()).await);
+    }
+
+    #[tokio::test]
+    async fn test_check_artifact_exists_coding_ignores_build_dirs() {
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut file = std::fs::File::create(target.join("artifact.bin")).unwrap();
+        file.write_all(b"build output").unwrap();
+        drop(file);
+
+        // Only build artifacts present → still no source work
+        assert!(!check_artifact_exists("coding", temp_dir.path()).await);
     }
 
     #[tokio::test]

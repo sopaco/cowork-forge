@@ -220,6 +220,7 @@ pub fn create_agent_from_config_with_stage(
     let mut builder = LlmAgentBuilder::new(&definition.id)
         .instruction(&instruction)
         .model(model);
+    builder = apply_model_settings(builder, &definition.model, &definition.id);
 
     // Add tools based on tool references
     for tool_ref in &definition.tools {
@@ -241,12 +242,79 @@ pub fn create_agent_from_config_with_stage(
     Ok(Arc::new(agent))
 }
 
+/// Apply the sampling parameters declared in the agent definition.
+///
+/// These fields were parsed from the JSON configs but never reached the model:
+/// every agent ran with the provider default, so a critic configured at
+/// `temperature: 0.3` actually sampled at whatever the provider decided (1.0 for
+/// OpenAI). The knobs existed only on paper.
+///
+/// `adk-agent` maps `generate_content_config.temperature/top_p/max_output_tokens`
+/// onto the provider request (`adk-model` reads them when building the body), so
+/// setting them here is the whole fix.
+fn apply_model_settings(
+    mut builder: LlmAgentBuilder,
+    settings: &crate::config_definition::ModelConfig,
+    agent_id: &str,
+) -> LlmAgentBuilder {
+    let (temperature, top_p, max_tokens) = resolve_sampling(settings);
+
+    if let Some(temperature) = temperature {
+        builder = builder.temperature(temperature);
+    }
+    if let Some(top_p) = top_p {
+        builder = builder.top_p(top_p);
+    }
+    if let Some(max_tokens) = max_tokens {
+        builder = builder.max_output_tokens(max_tokens);
+    } else if settings.max_tokens.is_some() {
+        tracing::warn!(
+            "[AgentFactory] Ignoring invalid max_tokens={:?} for agent '{}'",
+            settings.max_tokens,
+            agent_id
+        );
+    }
+
+    builder
+}
+
+/// Normalise the declared sampling parameters into values a provider accepts.
+///
+/// Providers reject out-of-range input, so a typo in a JSON file would fail the
+/// whole stage. Clamping keeps the run alive; the log tells us the config is off.
+fn resolve_sampling(
+    settings: &crate::config_definition::ModelConfig,
+) -> (Option<f32>, Option<f32>, Option<i32>) {
+    let temperature = settings.temperature.map(|t| t.clamp(0.0, 2.0));
+    let top_p = settings.top_p.map(|p| p.clamp(0.0, 1.0));
+    let max_tokens = settings
+        .max_tokens
+        .and_then(|tokens| i32::try_from(tokens).ok())
+        .filter(|tokens| *tokens > 0);
+
+    (temperature, top_p, max_tokens)
+}
+
 /// Create a loop agent (Actor-Critic) from stage definition
 pub fn create_loop_agent_from_config(
     stage_definition: &StageDefinition,
     model: Arc<dyn Llm>,
     iteration_id: String,
 ) -> Result<Arc<dyn Agent>> {
+    let (workflow, _actor) = create_actor_critic_from_config(stage_definition, model, iteration_id)?;
+    Ok(workflow)
+}
+
+/// Build the actor-critic pair plus the loop that runs them.
+///
+/// Returns `(workflow, actor)`. The actor is returned separately because the
+/// stage executor sometimes has to address one agent rather than the whole loop
+/// — notably when the artifact was described but never written.
+fn create_actor_critic_from_config(
+    stage_definition: &StageDefinition,
+    model: Arc<dyn Llm>,
+    iteration_id: String,
+) -> Result<(Arc<dyn Agent>, Arc<dyn Agent>)> {
     let actor_critic = stage_definition.actor_critic.as_ref()
         .with_context(|| format!("Stage {} is ActorCritic type but has no actor_critic config", stage_definition.id))?;
 
@@ -277,11 +345,11 @@ pub fn create_loop_agent_from_config(
     let max_iterations = actor_critic.max_iterations;
     let mut loop_agent = LoopAgent::new(
         &stage_definition.id,
-        vec![actor, critic],
+        vec![actor.clone(), critic],
     );
     loop_agent = loop_agent.with_max_iterations(max_iterations);
 
-    Ok(Arc::new(loop_agent))
+    Ok((Arc::new(loop_agent), actor))
 }
 
 /// Create a simple (non-loop) agent from config with optional stage context for skill matching
@@ -309,6 +377,7 @@ fn create_simple_agent_from_config_with_stage(
     let mut builder = LlmAgentBuilder::new(&definition.id)
         .instruction(&instruction)
         .model(model);
+    builder = apply_model_settings(builder, &definition.model, &definition.id);
 
     // Add tools
     for tool_ref in &definition.tools {
@@ -325,7 +394,10 @@ fn create_simple_agent_from_config_with_stage(
     // - Critic agents use None to avoid paying for Actor's full conversation history;
     //   Critics load artifacts via tools (load_prd_doc, get_plan, etc.) rather than
     //   reading conversation history, which significantly reduces token usage.
-    // - Simple agents default to None to keep context focused.
+    // - Single-role stages (idea / check / delivery) also use Default now: their
+    //   session is scoped to that one stage, so the history is their own previous
+    //   turn — which is exactly what the "save your artifact" follow-up needs in
+    //   order to reach the document it just wrote.
     let include_contents = match &definition.include_contents {
         IncludeContentsMode::None => IncludeContents::None,
         IncludeContentsMode::Default => IncludeContents::Default,
@@ -419,9 +491,14 @@ fn create_tool_from_reference(tool_id: &str, iteration_id: &str) -> Result<Arc<d
         // File tools
         "read_file" => Arc::new(ReadFileTool),
         "write_file" => Arc::new(WriteFileTool),
+        "edit_file" => Arc::new(EditFileTool),
         "list_files" => Arc::new(ListFilesTool),
         "run_command" => Arc::new(RunCommandTool),
         "read_file_truncated" => Arc::new(ReadFileTruncatedTool),
+
+        // Search tools
+        "grep" => Arc::new(GrepTool),
+        "glob" => Arc::new(GlobTool),
 
         // Document tools
         "load_idea" => Arc::new(LoadIdeaTool),
@@ -489,6 +566,28 @@ pub fn create_agent_for_stage(
     model: Arc<dyn Llm>,
     iteration_id: String,
 ) -> Result<Arc<dyn Agent>> {
+    Ok(create_agents_for_stage(stage_id, model, iteration_id)?.main)
+}
+
+/// The agents one stage run needs.
+pub struct StageAgentBundle {
+    /// What the stage runs: the single agent, or the actor-critic loop.
+    pub main: Arc<dyn Agent>,
+    /// Who is asked to save an artifact that `main` described but never wrote.
+    ///
+    /// For an actor-critic stage this is the actor, not the loop. Sending the
+    /// save turn into the loop also runs the critic, which reviews an artifact
+    /// that still does not exist, repeats its finding, and burns the turn that
+    /// was meant to produce the file.
+    pub writer: Arc<dyn Agent>,
+}
+
+/// Create every agent a stage needs, keeping the actor addressable.
+pub fn create_agents_for_stage(
+    stage_id: &str,
+    model: Arc<dyn Llm>,
+    iteration_id: String,
+) -> Result<StageAgentBundle> {
     // Set iteration ID for data tools
     set_iteration_id(iteration_id.clone());
 
@@ -504,10 +603,18 @@ pub fn create_agent_for_stage(
                 .with_context(|| format!("Simple stage {} has no agent reference", stage_id))?;
             let agent_def = registry.get_agent(agent_id)
                 .with_context(|| format!("Agent not found: {}", agent_id))?;
-            create_agent_from_config_with_stage(&agent_def, model, iteration_id, Some(&stage.stage_type))
+            let agent = create_agent_from_config_with_stage(&agent_def, model, iteration_id, Some(&stage.stage_type))?;
+            Ok(StageAgentBundle {
+                writer: agent.clone(),
+                main: agent,
+            })
         }
         StageType::ActorCritic => {
-            create_loop_agent_from_config(&stage, model, iteration_id)
+            let (workflow, actor) = create_actor_critic_from_config(&stage, model, iteration_id)?;
+            Ok(StageAgentBundle {
+                main: workflow,
+                writer: actor,
+            })
         }
     }
 }
@@ -563,5 +670,64 @@ fn include_contents_mode_to_adk(mode: &IncludeContentsMode) -> IncludeContents {
         IncludeContentsMode::Default => IncludeContents::Default,
         IncludeContentsMode::All => IncludeContents::Default,
         IncludeContentsMode::Selected(_) => IncludeContents::Default,
+    }
+}
+
+#[cfg(test)]
+mod model_settings_tests {
+    use super::*;
+    use crate::config_definition::ModelConfig;
+
+    fn settings(
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        max_tokens: Option<u32>,
+    ) -> ModelConfig {
+        ModelConfig {
+            model_id: None,
+            temperature,
+            top_p,
+            max_tokens,
+        }
+    }
+
+    #[test]
+    fn declared_sampling_parameters_are_forwarded() {
+        let (temperature, top_p, max_tokens) =
+            resolve_sampling(&settings(Some(0.3), Some(0.9), Some(2048)));
+
+        assert_eq!(temperature, Some(0.3));
+        assert_eq!(top_p, Some(0.9));
+        assert_eq!(max_tokens, Some(2048));
+    }
+
+    #[test]
+    fn unset_parameters_stay_unset() {
+        // "not configured" must reach the provider as "not configured", not as
+        // some inherited default — that is what made the JSON knobs dead.
+        let (temperature, top_p, max_tokens) = resolve_sampling(&settings(None, None, None));
+
+        assert!(temperature.is_none());
+        assert!(top_p.is_none());
+        assert!(max_tokens.is_none());
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped_not_rejected() {
+        let (temperature, top_p, _) = resolve_sampling(&settings(Some(3.5), Some(1.4), None));
+
+        assert_eq!(temperature, Some(2.0));
+        assert_eq!(top_p, Some(1.0));
+
+        let (temperature, _, _) = resolve_sampling(&settings(Some(-0.2), None, None));
+        assert_eq!(temperature, Some(0.0));
+    }
+
+    #[test]
+    fn zero_max_tokens_is_dropped() {
+        // `max_output_tokens: 0` would ask the model for nothing; drop it rather
+        // than send a request that can only fail.
+        let (_, _, max_tokens) = resolve_sampling(&settings(None, None, Some(0)));
+        assert!(max_tokens.is_none());
     }
 }
