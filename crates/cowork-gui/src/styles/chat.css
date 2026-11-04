@@ -12,13 +12,35 @@
 }
 
 /* Message Row */
-.chat-msg-row {
-  padding: 16px 24px;
-  animation: msgFadeIn 0.25s ease-out;
+/* 每个消息由 react-window 渲染成一个绝对定位的槽位（.chat-msg-slot），
+   槽位高度来自实测的 .chat-msg-inner 高度，所以行与行之间不会出现多余留白。 */
+.chat-msg-slot {
+  padding: 0;
 }
 
-.chat-msg-row + .chat-msg-row {
+.chat-msg-inner {
+  width: 100%;
+}
+
+/* 顶层对话回合之间的分隔线 */
+.chat-msg-inner--sep {
   border-top: 1px solid var(--border-light);
+}
+
+/* 工具调用 / 工具结果：作为上一条 agent 消息的子产物，缩进并弱化显示 */
+.chat-msg-inner--sub .chat-msg-row {
+  padding-left: 52px;
+}
+
+.chat-msg-inner--sub .chat-tool-bar {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+/* 基础行距：紧凑但留有呼吸感 */
+.chat-msg-row {
+  padding: 10px 24px;
+  animation: msgFadeIn 0.25s ease-out;
 }
 
 @keyframes msgFadeIn {
@@ -35,12 +57,12 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .chat-msg-agent .chat-agent-avatar {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 3px;
   object-fit: cover;
   flex-shrink: 0;
@@ -145,7 +167,7 @@
 /* ---- Tool Call Message ---- */
 .chat-msg-tool-call {
   background: var(--bg-base);
-  padding: 12px 24px !important;
+  padding: 6px 24px;
 }
 
 .chat-msg-tool-call .chat-tool-bar {
@@ -191,7 +213,7 @@
 /* ---- Tool Result Message ---- */
 .chat-msg-tool-result {
   background: var(--bg-base);
-  padding: 8px 24px !important;
+  padding: 4px 24px;
 }
 
 .chat-msg-tool-result .chat-tool-result-bar {

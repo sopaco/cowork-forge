@@ -22,6 +22,7 @@ source: .
   - Cargo.toml
   - crates/
     - cowork-gui/
+    - cowork-forge/
     - cowork-cli/
     - cowork-core/
   - LICENSE

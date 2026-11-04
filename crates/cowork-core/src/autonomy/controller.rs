@@ -21,7 +21,7 @@ use crate::domain::idea::{
     compute_fingerprint, DecisionAction, Idea, IdeaDecision, IdeaDraft, IdeaRewrite, IdeaSource,
     IdeaStatus, IdeaSummary,
 };
-use crate::domain::{InheritanceMode, Iteration, IterationStatus};
+use crate::domain::{InheritanceMode, Iteration};
 use crate::persistence::idea_store::DecisionLogEntry;
 use crate::persistence::{AutonomyStore, IdeaStore, IterationStore, ProjectStore};
 
@@ -548,6 +548,11 @@ impl AutonomyController {
 
     /// 由建议创建迭代：复用现有 7 阶段流水线，不新增 stage。
     ///
+    /// 基准迭代 = **最近一次最新的迭代**（`number` 最大者），不要求已完成：
+    /// 自主模式是在既有代码上继续演进，最新的那一版才是当前的真实基线。
+    /// 哪怕最新迭代只跑到一半，它已产出的代码也正是下一轮该继承的东西；
+    /// 按「已完成」过滤反而会在最新迭代尚未收尾时退回更早的版本，把新代码丢掉。
+    ///
     /// 继承模式**显式**指定为 `Partial`（只复制代码、重新生成文档），
     /// 不依赖 `Default`（domain 与 config_definition 两份枚举默认值不同）。
     pub fn create_iteration_from_idea(&mut self, idea: &Idea) -> anyhow::Result<Iteration> {
@@ -559,11 +564,21 @@ impl AutonomyController {
         // 执行互斥：迭代执行期间不允许创建新迭代（会与执行路径竞争 project.json）
         let _guard = crate::execution_guard::ExecutionGuard::try_acquire("autonomy", &idea.id)?;
 
-        let base = project
-            .iterations
+        let iteration_store = IterationStore::new();
+
+        // 先用迭代文件校准 project.json 的 summary 列表：summary 只在迭代**创建**时
+        // 写入、之后从不刷新（status 永远停在 Draft），import 路径更是根本不写 summary。
+        // 不校准的话，下面的基准选择与迭代编号都建立在陈旧数据上。
+        let iterations = iteration_store.load_all().unwrap_or_default();
+        if !iterations.is_empty() {
+            project.iterations = iterations.iter().map(|i| i.to_summary()).collect();
+        }
+
+        // 基准 = 最近一次最新的迭代。`load_all()` 已按 number 升序，
+        // 同号时以 started_at 兜底，保证选出的基准唯一。
+        let base = iterations
             .iter()
-            .filter(|i| i.status == IterationStatus::Completed)
-            .max_by_key(|i| i.number)
+            .max_by_key(|i| (i.number, i.started_at))
             .cloned();
 
         let description = build_iteration_description(idea);
@@ -580,7 +595,6 @@ impl AutonomyController {
         };
         iteration.source_idea_id = Some(idea.id.clone());
 
-        let iteration_store = IterationStore::new();
         iteration_store.save(&iteration)?;
         project_store.add_iteration(&mut project, iteration.to_summary())?;
         Ok(iteration)
@@ -1265,6 +1279,7 @@ mod tests {
     use super::*;
     use crate::data::models::Priority;
     use crate::domain::idea::{Effort, Evidence, IdeaScope};
+    use crate::domain::IterationStatus;
     use crate::persistence::WORKSPACE_TEST_LOCK as TEST_LOCK;
     use adk_core::{AdkError, LlmRequest, LlmResponseStream};
     use async_trait::async_trait;
@@ -1598,6 +1613,99 @@ mod tests {
         assert_eq!(iteration.inheritance, InheritanceMode::Partial);
         assert_eq!(iteration.base_iteration_id.as_deref(), Some(base.id.as_str()));
         assert_eq!(iteration.source_idea_id.as_deref(), Some(idea.id.as_str()));
+    }
+
+    /// 基准迭代 = 最近一次最新的迭代，不要求已完成。
+    ///
+    /// 场景：迭代 #2 还在跑（未完成），#1 早已完成。基准必须取 #2——
+    /// 最新那一版才是当前的真实基线，它已产出的代码正是下一轮该继承的东西。
+    #[test]
+    fn accept_uses_latest_iteration_as_base_even_when_not_completed() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _temp = setup_workspace();
+
+        let project_store = ProjectStore::new();
+        let mut project = project_store.load().expect("load").expect("project");
+
+        // #1：已完成
+        let mut older = Iteration::create_genesis(&project, "旧版".to_string(), "第一版".to_string());
+        older.start();
+        older.complete();
+        IterationStore::new().save(&older).expect("save older");
+        project_store
+            .add_iteration(&mut project, older.to_summary())
+            .expect("add older");
+
+        // #2：最新，但**未完成**（只创建、没跑完）
+        let newer = Iteration::create_evolution(
+            &project,
+            "新版".to_string(),
+            "第二版".to_string(),
+            older.id.clone(),
+            InheritanceMode::Partial,
+        );
+        IterationStore::new().save(&newer).expect("save newer");
+        project_store
+            .add_iteration(&mut project, newer.to_summary())
+            .expect("add newer");
+
+        let mut controller = AutonomyController::new().expect("controller");
+        let idea = controller
+            .propose_user_idea(draft("补上幂等", "重试会重复"))
+            .expect("idea");
+
+        let outcome = controller
+            .decide_idea(&idea.id, DecisionAction::Accept, "值得做", None, None)
+            .expect("decide");
+        let iteration = outcome.iteration.expect("iteration");
+
+        // 基准是 #2（最新），不是 #1（已完成但更旧）
+        assert_eq!(
+            iteration.base_iteration_id.as_deref(),
+            Some(newer.id.as_str()),
+            "基准应取最近一次最新的迭代"
+        );
+        assert_eq!(iteration.inheritance, InheritanceMode::Partial);
+    }
+
+    /// 回归保护：project.json 里的 summary.status 永远停在创建时的 Draft
+    /// （迭代完成只写 iterations/{id}.json，不回写 project.json）。
+    /// 基准选择因此**不能**依赖 summary 的 status——必须走迭代文件的真实数据。
+    #[test]
+    fn base_selection_does_not_depend_on_stale_project_summary_status() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _temp = setup_workspace();
+
+        let project_store = ProjectStore::new();
+        let mut project = project_store.load().expect("load").expect("project");
+
+        // 迭代真实状态是 Completed
+        let mut base = Iteration::create_genesis(&project, "基线".to_string(), "第一版".to_string());
+        base.start();
+        base.complete();
+        IterationStore::new().save(&base).expect("save base");
+
+        // 但 project.json 里的 summary 是**创建时**的 Draft（生产真实情况：
+        // add_iteration 只在创建时调用，之后不回写）
+        let mut stale = base.to_summary();
+        stale.status = IterationStatus::Draft;
+        project_store
+            .add_iteration(&mut project, stale)
+            .expect("add stale summary");
+
+        let mut controller = AutonomyController::new().expect("controller");
+        let idea = controller
+            .propose_user_idea(draft("补上幂等", "重试会重复"))
+            .expect("idea");
+
+        let outcome = controller
+            .decide_idea(&idea.id, DecisionAction::Accept, "值得做", None, None)
+            .expect("decide");
+        let iteration = outcome.iteration.expect("iteration");
+
+        // 即便 summary 说 Draft，也必须选它当基准（它就是最新的那个）
+        assert_eq!(iteration.base_iteration_id.as_deref(), Some(base.id.as_str()));
+        assert_eq!(iteration.inheritance, InheritanceMode::Partial);
     }
 
     #[tokio::test]

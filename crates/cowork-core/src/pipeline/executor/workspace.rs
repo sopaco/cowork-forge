@@ -31,6 +31,10 @@ pub async fn prepare_workspace(
 }
 
 /// Inherit workspace from base iteration
+///
+/// 基准迭代可能**从未执行过**（例如自主模式刚创建的 Draft 迭代）：
+/// 那种情况下它没有工作区目录。此时跳过继承而不是让整轮执行失败——
+/// 没有可继承的代码，退化成全新开始是正确结果，不是错误。
 async fn inherit_from_base(
     iteration_store: &IterationStore,
     interaction: &Arc<dyn InteractiveBackend>,
@@ -52,6 +56,19 @@ async fn inherit_from_base(
             // Full inheritance - copy all files including artifacts
             let base_workspace = iteration_store.workspace_path(base_iteration_id)?;
 
+            if !base_workspace.exists() {
+                interaction
+                    .show_message(
+                        crate::interaction::MessageLevel::Warning,
+                        format!(
+                            "Base iteration {} has no workspace yet (never executed); starting fresh",
+                            base_iteration_id
+                        ),
+                    )
+                    .await;
+                return Ok(());
+            }
+
             interaction
                 .show_message(
                     crate::interaction::MessageLevel::Info,
@@ -67,6 +84,19 @@ async fn inherit_from_base(
         InheritanceMode::Partial => {
             // Partial inheritance - copy code files only, not artifacts
             let base_workspace = iteration_store.workspace_path(base_iteration_id)?;
+
+            if !base_workspace.exists() {
+                interaction
+                    .show_message(
+                        crate::interaction::MessageLevel::Warning,
+                        format!(
+                            "Base iteration {} has no workspace yet (never executed); starting fresh",
+                            base_iteration_id
+                        ),
+                    )
+                    .await;
+                return Ok(());
+            }
 
             interaction
                 .show_message(

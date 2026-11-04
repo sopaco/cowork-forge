@@ -3,117 +3,80 @@
   "project": "cowork-forge",
   "repo_path": ".",
   "baseline": {
-    "git_head": "e8e064dc8576f4e87e99716b5a4d1fff837cd3c5",
-    "git_head_at": "2026-10-31T17:55:53.041624+00:00",
-    "dirty": false
+    "git_head": "3622e78ba7ac0c57f1fe604834fb43c55ab2162b",
+    "git_head_at": "2026-11-04T12:28:13.149508+00:00",
+    "dirty": true
   },
   "assets": {
     "agent_pack": {
       "path": "agent/repomix.md",
-      "synced_at": "2026-07-17T08:47:15.068260+00:00",
-      "baseline_git_head": "3648988c24af4765ce097bfce94c36802afa799a",
+      "synced_at": "2026-11-04T12:27:55.478802+00:00",
+      "baseline_git_head": "3622e78ba7ac0c57f1fe604834fb43c55ab2162b",
       "stale": false,
-      "freshness_score": 80
+      "freshness_score": 95
     },
     "agent_context": {
       "path": "agent/context.md",
-      "synced_at": "2026-07-17T08:50:26.623612+00:00",
-      "baseline_git_head": "3648988c24af4765ce097bfce94c36802afa799a",
-      "stale": true,
-      "stale_reason": "repo_advanced_4_commits",
-      "freshness_score": 72
+      "synced_at": "2026-11-04T12:28:12.972354+00:00",
+      "baseline_git_head": "3622e78ba7ac0c57f1fe604834fb43c55ab2162b",
+      "stale": false,
+      "freshness_score": 85
     },
     "human_docs": {
       "path": "human/",
-      "synced_at": "2026-07-17T08:47:15.071298+00:00",
+      "synced_at": "2026-11-04T12:27:55.479149+00:00",
       "stale": false,
-      "freshness_score": 80
+      "freshness_score": 95
     }
   },
   "drift": {
-    "commits_since_baseline": 4,
-    "changed_files_since_baseline": 58,
-    "sample_changed_files": [
-      ".gitignore",
-      "autonomous-mode-design.md",
-      "crates/cowork-core/src/agents/iterative_assistant.rs",
-      "crates/cowork-core/src/agents/mod.rs",
-      "crates/cowork-core/src/agents/research_agent.rs",
-      "crates/cowork-core/src/autonomy/budget.rs",
-      "crates/cowork-core/src/autonomy/config.rs",
-      "crates/cowork-core/src/autonomy/controller.rs",
-      "crates/cowork-core/src/autonomy/cycle.rs",
-      "crates/cowork-core/src/autonomy/mod.rs",
-      "crates/cowork-core/src/autonomy/research.rs",
-      "crates/cowork-core/src/autonomy/state.rs"
-    ]
+    "commits_since_baseline": 0,
+    "changed_files_since_baseline": 0,
+    "sample_changed_files": []
   },
   "summary": {
-    "overall_score": 72,
-    "overall_stale": true,
-    "commits_since_baseline": 4,
-    "changed_files_count": 58,
-    "current_git_head": "e8e064d",
-    "working_tree_dirty": false,
+    "overall_score": 85,
+    "overall_stale": false,
+    "commits_since_baseline": 0,
+    "changed_files_count": 0,
+    "current_git_head": "3622e78",
+    "working_tree_dirty": true,
     "is_git_repo": true,
-    "last_computed_at": "2026-10-31T17:55:53.041624+00:00",
-    "stale_reason": "repo_advanced_4_commits",
-    "agent_pack_score": 80,
-    "agent_context_score": 72,
-    "human_docs_score": 80,
+    "last_computed_at": "2026-11-04T12:28:13.149508+00:00",
+    "agent_pack_score": 95,
+    "agent_context_score": 85,
+    "human_docs_score": 95,
     "macro_preload_allowed": true,
     "drift_factors": [
       {
-        "id": "commits_behind",
-        "severity": "medium",
-        "title": "代码已前进 4 个提交",
-        "detail": "知识资产 baseline 为 3648988c24af4765ce097bfce94c36802afa799a，当前 HEAD 为 e8e064d。每多 1 个提交约扣 2 分（上限 40 分）。",
-        "points_lost": 8
+        "id": "baseline_match",
+        "severity": "info",
+        "title": "与 baseline 提交一致",
+        "detail": "源码索引与 Agent 上下文均基于提交 3622e78ba7ac0c57f1fe604834fb43c55ab2162b 生成，相对 HEAD 无文件漂移。"
       },
       {
-        "id": "files_changed",
-        "severity": "high",
-        "title": "58 个文件相对 baseline 有变更",
-        "detail": "变更文件占索引规模的比例越高，扣分越多（上限 30 分）。下方列出部分路径。",
-        "points_lost": 7
-      },
-      {
-        "id": "pack_age",
+        "id": "dirty_tree",
         "severity": "medium",
-        "title": "源码索引已生成 106 天",
-        "detail": "距上次 Repomix 打包越久，额外扣分越多（每天约 1 分，上限 5 分）。",
+        "title": "工作区有未提交修改",
+        "detail": "Git 工作区在源码路径上有未提交改动（已排除 `.terrain/` 等知识产出目录）。知识资产基于某次提交快照，与磁盘上的未提交源码改动不一致，扣 5 分。",
         "points_lost": 5
       },
       {
         "id": "context_lineage",
         "severity": "info",
         "title": "Agent 上下文按派生资产折算",
-        "detail": "context.md 由 LLM 从源码索引推导而来，可信度按 90% 折算：原始分 80/100 → 72/100。因此该层上限为 90 分，综合分也不会更高。",
-        "points_lost": 8
+        "detail": "context.md 由 LLM 从源码索引推导而来，可信度按 90% 折算：原始分 95/100 → 85/100。因此该层上限为 90 分，综合分也不会更高。",
+        "points_lost": 10
       },
       {
         "id": "overall_driver",
         "severity": "info",
         "title": "总分由 Agent 架构上下文决定",
-        "detail": "综合分取三层最低值：源码索引 80、Agent 上下文 72、人类文档 80。"
+        "detail": "综合分取三层最低值：源码索引 95、Agent 上下文 85、人类文档 95。"
       }
     ],
-    "sample_changed_files": [
-      ".gitignore",
-      "autonomous-mode-design.md",
-      "crates/cowork-core/src/agents/iterative_assistant.rs",
-      "crates/cowork-core/src/agents/mod.rs",
-      "crates/cowork-core/src/agents/research_agent.rs",
-      "crates/cowork-core/src/autonomy/budget.rs",
-      "crates/cowork-core/src/autonomy/config.rs",
-      "crates/cowork-core/src/autonomy/controller.rs",
-      "crates/cowork-core/src/autonomy/cycle.rs",
-      "crates/cowork-core/src/autonomy/mod.rs",
-      "crates/cowork-core/src/autonomy/research.rs",
-      "crates/cowork-core/src/autonomy/state.rs"
-    ],
-    "pack_baseline_short": "3648988",
-    "context_baseline_short": "3648988"
+    "pack_baseline_short": "3622e78",
+    "context_baseline_short": "3622e78"
   },
-  "last_computed_at": "2026-10-31T17:55:53.041624+00:00"
+  "last_computed_at": "2026-11-04T12:28:13.149508+00:00"
 }

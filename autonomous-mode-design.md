@@ -189,7 +189,9 @@ flowchart TB
 | Tauri 适配 | commands 薄壳 + 事件推送 | `cowork-gui/src-tauri/src/commands/autonomy.rs`（新） |
 | React 界面 | 自主面板、建议卡片、决策交互 | `cowork-gui/src/components/`（见 §11 GUI 设计） |
 
-**与 7 阶段的衔接**：`Gate.采纳(idea)` → core 函数 `create_iteration_from_idea(idea)`（内部显式指定 `InheritanceMode`、`base_iteration_id = 最近完成迭代`）→ 既有 `IterationExecutor::execute`。idea 的内容映射进 `Iteration.description` 并作为 idea 阶段的输入约束（写入迭代 session 或作为首个 HITL 的初始上下文），流水线本身零改动。
+**与 7 阶段的衔接**：`Gate.采纳(idea)` → core 函数 `create_iteration_from_idea(idea)`（内部显式指定 `InheritanceMode`、`base_iteration_id = 最近一次最新的迭代`，不要求已完成）→ 既有 `IterationExecutor::execute`。idea 的内容映射进 `Iteration.description` 并作为 idea 阶段的输入约束（写入迭代 session 或作为首个 HITL 的初始上下文），流水线本身零改动。
+
+**基准迭代的取值来源**：取自 `iterations/*.json`（`IterationStore::load_all()`），**不**取自 `project.json` 的 `iterations[]` summary。summary 只在迭代**创建**时写入、之后从不刷新（迭代完成只更新 `iterations/{id}.json`），其 `status` 永远停在创建时的 `Draft`；按 `Completed` 过滤会必然落空。
 
 ---
 

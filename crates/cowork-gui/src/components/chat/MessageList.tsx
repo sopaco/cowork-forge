@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useRef, useState, useEffect } from 'react';
+import React, { memo, useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
 import { VariableSizeList as List } from 'react-window';
 import { Spin } from 'antd';
 import { RobotOutlined } from '@ant-design/icons';
@@ -55,46 +55,46 @@ interface MessageListProps {
   onActionClick?: (action: PMAction) => void;
 }
 
-// Stable key generation
-const getMessageKey = (msg: ChatMessage, index: number): string => {
-  if (msg.type === 'thinking') return `t-${index}-${msg.agentName || 'a'}`;
-  if (msg.type === 'tool_call') return `tc-${index}-${(msg as ToolCallMessage).toolName}`;
-  if (msg.type === 'tool_result') return `tr-${index}-${(msg as ToolResultMessage).toolName}`;
-  const ts = (msg as { timestamp?: string | number }).timestamp;
-  return ts ? `m-${ts}` : `m-${index}`;
-};
-
-// 估算每条消息行高（用于 react-window）
-// 注意：宁可高估也不要低估 — 低估会导致行底部被裁剪（用户气泡底部被遮住）
+// 估算每条消息行高 —— 仅在真实高度尚未测得时作为占位值。
+// 注意：Markdown 渲染后的真实高度无法靠字数推算（代码块、表格、列表换行都会影响），
+// 所以这个估算只用于首帧；真实高度由 ResizeObserver 实测后回写给 itemSize（见 RowSlot）。
 const estimateItemSize = (msg: ChatMessage | undefined, containerWidth: number): number => {
-  if (!msg) return 80;
+  if (!msg) return 60;
   switch (msg.type) {
     case 'user': {
       const content = (msg as { content: string }).content || '';
-      // 用户气泡 max-width 75% + padding 10/16，行 padding 16/24
+      // 用户气泡 max-width 75% + padding 10/16，行 padding 12/24
       // 每行 ~50 字符（14px font, ~7-8px/char, 可用宽度 ~container * 0.75 - 32）
       const charsPerLine = Math.max(Math.floor((containerWidth * 0.75 - 32) / 8), 20);
       const lines = Math.ceil(content.length / charsPerLine) + (content.includes('\n') ? content.split('\n').length - 1 : 0);
-      // row padding 32 + bubble padding 20 + content，增加少量缓冲
-      return Math.max(90, lines * 24 + 60);
+      // 行 padding 24 + 气泡 padding 20 + 内容行高 24
+      return Math.max(68, lines * 24 + 44);
     }
-    case 'tool_call':
+    case 'tool_call': {
+      const args = (msg as { arguments?: Record<string, unknown> }).arguments;
+      const argText = args && Object.keys(args).length > 0 ? JSON.stringify(args, null, 2) : '';
+      const argLines = argText ? argText.split('\n').length : 0;
+      // 行 padding 20 + 工具条 20 + 参数块（margin 6 + padding 16 + 行高 18）
+      const argsHeight = argLines > 0 ? Math.min(96, 16 + argLines * 18) : 0;
+      return 46 + argsHeight;
+    }
     case 'tool_result':
-      return 64;
+      // 行 padding 16 + 条目行高 18
+      return 34;
     case 'thinking':
-      return (msg as ThinkingMessage).isExpanded ? 220 : 48;
+      return (msg as ThinkingMessage).isExpanded ? 248 : 48;
     case 'error':
-      return 72;
+      return 52;
     case 'pm_agent': {
       const content = (msg as { content: string }).content || '';
       const charsPerLine = Math.max(Math.floor((containerWidth - 80) / 8), 30);
       const explicitLines = content.split('\n').length;
       const wrappedLines = Math.ceil(content.length / charsPerLine);
       const lines = Math.max(explicitLines, wrappedLines);
-      // 留出 actions 按钮区域 (~50px) 和 header (~32px)，并增加 markdown 边距缓冲
+      // 留出 actions 按钮区域 (~50px)
       const actions = (msg as { actions?: unknown[] }).actions;
       const actionsHeight = actions && actions.length > 0 ? 50 : 0;
-      return Math.max(140, lines * 24 + 100 + actionsHeight);
+      return Math.max(94, lines * 24 + 54 + actionsHeight);
     }
     case 'agent':
     default: {
@@ -103,10 +103,96 @@ const estimateItemSize = (msg: ChatMessage | undefined, containerWidth: number):
       const explicitLines = content.split('\n').length;
       const wrappedLines = Math.ceil(content.length / charsPerLine);
       const lines = Math.max(explicitLines, wrappedLines);
-      // markdown-body line-height 1.7 + 段落/列表边距缓冲
-      return Math.max(120, lines * 24 + 100);
+      // 行 padding 24 + 头像行 24 + 标题间距 6 + 内容行高 24
+      return Math.max(78, lines * 24 + 54);
     }
   }
+};
+
+// 消息的稳定身份：同一位置上的消息被替换后 key 会变，之前实测的高度自动失效
+const rowKeyOf = (msg: ChatMessage | undefined, index: number): string =>
+  msg ? `${msg.type}:${(msg as { timestamp?: string }).timestamp ?? ''}:${index}` : `empty:${index}`;
+
+// 内容签名：内容变了就要重新实测高度
+// 注意不能只看长度 —— 等长替换（例如换行位置变化）同样会改变渲染高度，
+// 所以这里用「长度 + 末尾片段」做指纹，兼顾准确与计算开销。
+const contentSignature = (msg: ChatMessage): string => {
+  switch (msg.type) {
+    case 'agent':
+    case 'pm_agent':
+    case 'user': {
+      const c = (msg as { content: string }).content ?? '';
+      return `${c.length}:${c.slice(-24)}`;
+    }
+    case 'tool_call': {
+      const args = (msg as ToolCallMessage).arguments || {};
+      const text = JSON.stringify(args);
+      return `${text.length}:${text.slice(-24)}`;
+    }
+    case 'thinking': {
+      const c = (msg as { content: string }).content ?? '';
+      return `${(msg as ThinkingMessage).isExpanded ? 1 : 0}:${c.length}:${c.slice(-16)}`;
+    }
+    default:
+      return '';
+  }
+};
+
+// 工具调用 / 工具结果是上一条 agent 消息的子产物，视觉上不单独起一行分隔
+const isSubordinate = (type: string): boolean =>
+  type === 'tool_call' || type === 'tool_result';
+
+// ---- 行高实测 ----
+// react-window 的行槽位高度只能来自 itemSize()，而虚拟列表无法预知 Markdown 渲染后的真实高度。
+// 用 ResizeObserver 量出每一行渲染后的实际高度并回写给 itemSize，
+// 让槽位高度与内容严格一致 —— 否则估算偏大会留下大片空白，估算偏小会让内容互相重叠。
+interface RowSlotProps {
+  index: number;
+  style: React.CSSProperties;
+  rowKey: string;
+  separated: boolean;
+  subordinate: boolean;
+  contentKey: string;
+  onMeasure: (index: number, rowKey: string, height: number) => void;
+  children: React.ReactNode;
+}
+
+const RowSlot: React.FC<RowSlotProps> = ({
+  index, style, rowKey, separated, subordinate, contentKey, onMeasure, children,
+}) => {
+  const innerRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const el = innerRef.current;
+    if (!el) return;
+
+    const report = () => {
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) onMeasure(index, rowKey, h);
+    };
+
+    // 先同步测一次（内容变化时立即拿到真实高度，避免一帧错位）
+    report();
+
+    // 再持续观察（图片加载完 / 代码高亮渲染完 / 容器宽度变化等）
+    const ro = new ResizeObserver(report);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [index, rowKey, contentKey, onMeasure]);
+
+  const cls = [
+    'chat-msg-inner',
+    separated ? 'chat-msg-inner--sep' : '',
+    subordinate ? 'chat-msg-inner--sub' : '',
+  ].filter(Boolean).join(' ');
+
+  return (
+    <div style={style} className="chat-msg-slot">
+      <div ref={innerRef} className={cls}>
+        {children}
+      </div>
+    </div>
+  );
 };
 
 // ---- Thinking Message ----
@@ -259,57 +345,88 @@ interface RowData {
   messages: ChatMessage[];
   onToggleThinking: (index: number) => void;
   onActionClick?: (action: PMAction) => void;
+  onMeasure: (index: number, rowKey: string, height: number) => void;
 }
 
 const PipelineRow: React.FC<{ index: number; style: React.CSSProperties; data: RowData }> = ({ index, style, data }) => {
   const msg = data.messages[index];
-  const key = getMessageKey(msg, index);
+  const separated = index > 0 && !isSubordinate(msg.type);
+  const subordinate = isSubordinate(msg.type);
+  const rowKey = rowKeyOf(msg, index);
+  const sig = contentSignature(msg);
 
   switch (msg.type) {
     case 'user':
-      return <div style={style}><UserMessageItem key={key} content={(msg as { content: string }).content} /></div>;
+      return (
+        <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+          <UserMessageItem content={(msg as { content: string }).content} />
+        </RowSlot>
+      );
     case 'thinking':
       return (
-        <div style={style}>
+        <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
           <ThinkingMessageItem
-            key={key}
             message={msg as ThinkingMessage}
             onToggle={() => data.onToggleThinking(index)}
           />
-        </div>
+        </RowSlot>
       );
     case 'tool_call':
-      return <div style={style}><ToolCallMessageItem key={key} message={msg as ToolCallMessage} /></div>;
+      return (
+        <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+          <ToolCallMessageItem message={msg as ToolCallMessage} />
+        </RowSlot>
+      );
     case 'tool_result':
-      return <div style={style}><ToolResultMessageItem key={key} message={msg as ToolResultMessage} /></div>;
-    case 'agent':
-      return <div style={style}><AgentMessageItem key={key} message={msg} /></div>;
+      return (
+        <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+          <ToolResultMessageItem message={msg as ToolResultMessage} />
+        </RowSlot>
+      );
     case 'error':
-      return <div style={style}><ErrorMessageItem key={key} content={(msg as { content: string }).content} /></div>;
+      return (
+        <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+          <ErrorMessageItem content={(msg as { content: string }).content} />
+        </RowSlot>
+      );
     default:
-      return <div style={style}><AgentMessageItem key={key} message={msg} /></div>;
+      return (
+        <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+          <AgentMessageItem message={msg} />
+        </RowSlot>
+      );
   }
 };
 
 const PMRow: React.FC<{ index: number; style: React.CSSProperties; data: RowData }> = ({ index, style, data }) => {
   const msg = data.messages[index];
-  const key = `pm-${getMessageKey(msg, index)}`;
+  const separated = index > 0 && !isSubordinate(msg.type);
+  const subordinate = isSubordinate(msg.type);
+  const rowKey = rowKeyOf(msg, index);
+  const sig = contentSignature(msg);
 
   if (msg.type === 'user') {
-    return <div style={style}><UserMessageItem key={key} content={(msg as { content: string }).content} /></div>;
+    return (
+      <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+        <UserMessageItem content={(msg as { content: string }).content} />
+      </RowSlot>
+    );
   }
   if (msg.type === 'pm_agent') {
     return (
-      <div style={style}>
+      <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
         <PMAgentMessageItem
-          key={key}
           message={msg as PMAgentMessage}
           onActionClick={data.onActionClick}
         />
-      </div>
+      </RowSlot>
     );
   }
-  return <div style={style}><ErrorMessageItem key={key} content={(msg as { content: string }).content} /></div>;
+  return (
+    <RowSlot index={index} style={style} rowKey={rowKey} separated={separated} subordinate={subordinate} contentKey={sig} onMeasure={data.onMeasure}>
+      <ErrorMessageItem content={(msg as { content: string }).content} />
+    </RowSlot>
+  );
 };
 
 // ---- Main Message List ----
@@ -325,74 +442,141 @@ const MessageListInner: React.FC<MessageListProps> = ({
   const safeMessages = Array.isArray(messages) ? messages : [];
   const safePmMessages = Array.isArray(pmMessages) ? pmMessages : [];
 
-  // 测量容器宽高，用于 react-window List 尺寸和行高估算
+  // 测量容器宽高，用于 react-window 尺寸与高度估算
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(800);
   const [containerHeight, setContainerHeight] = useState(600);
   useEffect(() => {
-    if (!containerRef.current) return;
+    const el = containerRef.current;
+    if (!el) return;
     const observer = new ResizeObserver(entries => {
       for (const entry of entries) {
         setContainerWidth(entry.contentRect.width);
         setContainerHeight(entry.contentRect.height);
       }
     });
-    observer.observe(containerRef.current);
+    observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  // 滚动到底部 ref
+  // react-window 的滚动容器
   const listRef = useRef<List>(null);
+  const outerRef = useRef<HTMLDivElement | null>(null);
   const lastCountRef = useRef(0);
 
-  // 列表数据
+  // ---- 实测行高 ----
+  // measuredRef: rowKey -> 已实测高度（未测得的行退回估算值）
+  const measuredRef = useRef(new Map<string, number>());
+  // pendingRef: 本次待写回的高度变化 index -> { prev, next }
+  const pendingRef = useRef(new Map<number, { prev: number; next: number }>());
+  // 当前视口的首行（用于判断高度变化是否发生在视口之上）
+  const visibleStartRef = useRef(0);
+  // 用户是否停在列表底部（决定新内容要不要自动跟随）
+  const atBottomRef = useRef(true);
+
   const activeMessages = mode === 'pm_agent' ? safePmMessages : safeMessages;
-  const isEmpty = activeMessages.length === 0;
 
-  // 自动滚动到底部 + 流式期间重新测量行高（避免高度缓存导致气泡被裁剪）
-  useEffect(() => {
-    if (activeMessages.length === 0) return;
-    if (activeMessages.length !== lastCountRef.current) {
-      lastCountRef.current = activeMessages.length;
-      // 新消息到达时重置后面所有项的缓存高度
-      listRef.current?.resetAfterIndex(activeMessages.length - 2);
-      requestAnimationFrame(() => {
-        listRef.current?.scrollToItem(activeMessages.length - 1, 'end');
-      });
-    }
-  }, [activeMessages.length]);
+  // 用 ref 持有最新值，保证下面几个回调的引用稳定
+  const activeMessagesRef = useRef(activeMessages);
+  activeMessagesRef.current = activeMessages;
+  const containerWidthRef = useRef(containerWidth);
+  containerWidthRef.current = containerWidth;
 
-  // 流式期间持续滚到底部（最后一条还在变化但 length 没变）
-  const lastContentLen = activeMessages.length > 0
-    ? (activeMessages[activeMessages.length - 1] as { content?: string }).content?.length || 0
-    : 0;
-  useEffect(() => {
-    if (activeMessages.length === 0) return;
-    // 流式期间重新测量最后一条的高度（content 增长后高度可能变化）
-    listRef.current?.resetAfterIndex(activeMessages.length - 1);
-    requestAnimationFrame(() => {
-      listRef.current?.scrollToItem(activeMessages.length - 1, 'end');
+  const itemSize = useCallback((index: number) => {
+    const msg = activeMessagesRef.current[index];
+    const key = rowKeyOf(msg, index);
+    const measured = measuredRef.current.get(key);
+    if (measured !== undefined) return measured;
+    return estimateItemSize(msg, containerWidthRef.current);
+  }, []);
+
+  // 行高变化 → 记录差值，等本帧布局结束后统一写回列表
+  const handleMeasure = useCallback((index: number, rowKey: string, height: number) => {
+    const map = measuredRef.current;
+    const prevMeasured = map.get(rowKey);
+    if (prevMeasured !== undefined && Math.abs(prevMeasured - height) < 0.5) return;
+
+    // 之前实际占用的高度：测过就用实测值，没测过就用估算值
+    // 若本帧内已记录过该行，必须沿用最初那个 prev ——
+    // 否则第二次测量的 delta 会被算成「相对上一次测量」而非「相对实际占用高度」，
+    // 视口上方的行变矮时就会少补偿一段距离，滚动位置出现跳动。
+    const pending = pendingRef.current;
+    const existing = pending.get(index);
+    const prevApplied =
+      existing?.prev ??
+      prevMeasured ??
+      estimateItemSize(activeMessagesRef.current[index], containerWidthRef.current);
+
+    map.set(rowKey, height);
+    pending.set(index, { prev: prevApplied, next: height });
+  }, []);
+
+  // 把实测高度写回 react-window（resetAfterIndex 会让它重算行偏移）
+  useLayoutEffect(() => {
+    const pending = pendingRef.current;
+    if (pending.size === 0) return;
+    pendingRef.current = new Map();
+
+    const list = listRef.current;
+    if (!list) return;
+
+    const visibleStart = visibleStartRef.current;
+    let minIndex = Infinity;
+    let deltaAbove = 0;
+    pending.forEach((change, index) => {
+      if (index < minIndex) minIndex = index;
+      // 视口之上的行变高/变矮时需要补偿滚动距离，否则内容会跳动
+      if (index < visibleStart) deltaAbove += change.next - change.prev;
     });
-  }, [lastContentLen, activeMessages.length]);
+    if (!Number.isFinite(minIndex)) return;
 
-  // 当 PM actions 到达时重新测量（actions 增加高度）
-  const lastActionsLen = activeMessages.length > 0
-    ? (activeMessages[activeMessages.length - 1] as { actions?: unknown[] })?.actions?.length || 0
-    : 0;
-  useEffect(() => {
-    if (activeMessages.length === 0 || lastActionsLen === 0) return;
-    listRef.current?.resetAfterIndex(activeMessages.length - 1);
-  }, [lastActionsLen, activeMessages.length]);
+    // 从最小的变化行开始重算偏移（其后的行位置都会随之改变）
+    list.resetAfterIndex(minIndex);
+
+    // 高度变化会改变总高度，需要在重排后修正滚动位置
+    const followTail = atBottomRef.current;
+    requestAnimationFrame(() => {
+      const l = listRef.current;
+      const outer = outerRef.current;
+      if (!l || !outer) return;
+      const lastIndex = activeMessagesRef.current.length - 1;
+      if (followTail && lastIndex >= 0) {
+        l.scrollToItem(lastIndex, 'end');
+      } else if (deltaAbove !== 0) {
+        l.scrollTo(Math.max(0, outer.scrollTop + deltaAbove));
+      }
+    });
+  });
+
+  const handleItemsRendered = useCallback(({ visibleStartIndex }: { visibleStartIndex: number }) => {
+    visibleStartRef.current = visibleStartIndex;
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const outer = outerRef.current;
+    if (!outer) return;
+    atBottomRef.current = outer.scrollHeight - outer.scrollTop - outer.clientHeight <= 24;
+  }, []);
 
   const rowData: RowData = useMemo(() => ({
     messages: activeMessages as ChatMessage[],
     onToggleThinking,
     onActionClick,
-  }), [activeMessages, onToggleThinking, onActionClick]);
+    onMeasure: handleMeasure,
+  }), [activeMessages, onToggleThinking, onActionClick, handleMeasure]);
 
-  const itemSize = useMemo(() => (index: number) => {
-    return estimateItemSize(activeMessages[index], containerWidth);
-  }, [activeMessages, containerWidth]);
+  // 新消息到达 → 跟随到底部
+  useEffect(() => {
+    if (activeMessages.length === 0) return;
+    if (activeMessages.length === lastCountRef.current) return;
+    lastCountRef.current = activeMessages.length;
+    atBottomRef.current = true;
+    const list = listRef.current;
+    if (!list) return;
+    requestAnimationFrame(() => {
+      listRef.current?.scrollToItem(activeMessages.length - 1, 'end');
+    });
+  }, [activeMessages.length]);
 
   // 空状态
   if (mode === 'pm_agent' && safePmMessages.length === 0) {
@@ -408,12 +592,17 @@ const MessageListInner: React.FC<MessageListProps> = ({
     <div ref={containerRef} style={{ height: '100%', width: '100%' }}>
       <List
         ref={listRef}
+        outerRef={outerRef}
         height={containerHeight}
         itemCount={activeMessages.length}
         itemSize={itemSize}
+        estimatedItemSize={120}
         width="100%"
         itemData={rowData}
         overscanCount={4}
+        style={{ overflowAnchor: 'none' }}
+        onItemsRendered={handleItemsRendered}
+        onScroll={handleScroll}
       >
         {RowComponent}
       </List>
