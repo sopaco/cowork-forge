@@ -1,6 +1,7 @@
 // Load artifact tools - Load specific artifact files with path restrictions
 
 use crate::persistence::artifact_path;
+use super::{notify_tool_call, notify_tool_result};
 use adk_core::{Tool, ToolContext};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -69,18 +70,27 @@ impl Tool for LoadPrdDocTool {
         }))
     }
 
-    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
-        let path = artifact_path("prd.md")
-            .map_err(|e: anyhow::Error| adk_core::AdkError::tool(e.to_string()))?;
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
+        // `load_prd_doc` is one of the key verification tools: its call and its
+        // result must be visible in the event stream, otherwise a reviewer
+        // cannot tell whether the agent actually read the PRD before deciding.
+        notify_tool_call("load_prd_doc", &args);
+        let result: adk_core::Result<Value> = async {
+            let path = artifact_path("prd.md")
+                .map_err(|e: anyhow::Error| adk_core::AdkError::tool(e.to_string()))?;
 
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e: std::io::Error| adk_core::AdkError::tool(format!("Failed to read prd.md: {}", e)))?;
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e: std::io::Error| adk_core::AdkError::tool(format!("Failed to read prd.md: {}", e)))?;
 
-        Ok(json!({
-            "status": "success",
-            "content": content,
-            "file_path": "artifacts/prd.md"
-        }))
+            Ok(json!({
+                "status": "success",
+                "content": content,
+                "file_path": "artifacts/prd.md"
+            }))
+        }
+        .await;
+        notify_tool_result("load_prd_doc", &result);
+        result
     }
 }
 

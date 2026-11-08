@@ -3,6 +3,7 @@ import { App as AntApp } from 'antd';
 import { useProjectStore, useAgentStore, useUIStore } from '../stores';
 import { useShallow } from 'zustand/react/shallow';
 import API from '../api';
+import { flushChatPersistence, restoreChatHistory, pendingRecordToInputRequest } from '../services/chatHistory';
 
 /**
  * Hook for handling iteration-related actions
@@ -41,12 +42,35 @@ export function useIterationActions() {
 		async (iterationId: string) => {
 			try {
 				const { currentIteration, isExecuting } = useProjectStore.getState();
+				// Flush the transcript of the iteration we are leaving BEFORE
+				// switching, otherwise its last messages would be attributed to
+				// the iteration we are about to open.
+				await flushChatPersistence();
+				// 确认门绑定迭代：切走时清掉不属于目标迭代的待办，
+				// 否则在 B 面板提交的回答会投进 A 的 oneshot。
+				const { inputRequest, setInputRequest } = useAgentStore.getState();
+				if (inputRequest?.iterationId && inputRequest.iterationId !== iterationId) {
+					setInputRequest(null);
+				}
 				const fullIteration = await API.iteration.get(iterationId);
 
 				if (isExecuting && currentIteration?.id === iterationId) {
 					setCurrentIteration({ ...fullIteration, status: currentIteration.status });
 				} else {
 					setCurrentIteration(fullIteration);
+				}
+				await restoreChatHistory(iterationId);
+				// 切回原迭代时恢复它自己的待确认请求（后端按迭代目录持久化）。
+				try {
+					const records = await API.input.listPending();
+					const own = records.filter(r =>
+						r.iteration_id === iterationId && (r.status === 'pending' || r.status === 'orphaned'));
+					const chosen = own.find(r => r.status === 'pending') ?? own[0];
+					if (chosen && !useAgentStore.getState().inputRequest) {
+						setInputRequest(pendingRecordToInputRequest(chosen));
+					}
+				} catch (err) {
+					console.warn('[App] Failed to restore pending input for iteration', err);
 				}
 
 				// Release builds launched from Finder may leave stale processing flags
@@ -77,6 +101,36 @@ export function useIterationActions() {
 			message.info('Iteration execution started');
 		} catch (error) {
 			message.error('Failed to execute iteration: ' + error);
+			setProcessing(false);
+		}
+	}, [currentIteration, setProcessing, message]);
+
+	/**
+	 * Resume a Paused iteration (Q1: cancel/timeout is a resumable pause).
+	 */
+	const handleContinueIteration = useCallback(async () => {
+		if (!currentIteration) return;
+		try {
+			setProcessing(true);
+			await API.iteration.continue(currentIteration.id);
+			message.info('Continuing paused iteration...');
+		} catch (error) {
+			message.error('Failed to continue iteration: ' + error);
+			setProcessing(false);
+		}
+	}, [currentIteration, setProcessing, message]);
+
+	/**
+	 * Retry a Failed iteration from its current stage.
+	 */
+	const handleRetryIteration = useCallback(async () => {
+		if (!currentIteration) return;
+		try {
+			setProcessing(true);
+			await API.iteration.retry(currentIteration.id);
+			message.info('Retrying failed iteration...');
+		} catch (error) {
+			message.error('Failed to retry iteration: ' + error);
 			setProcessing(false);
 		}
 	}, [currentIteration, setProcessing, message]);
@@ -155,6 +209,8 @@ export function useIterationActions() {
 	return {
 		handleSelectIteration,
 		handleExecuteIteration,
+		handleContinueIteration,
+		handleRetryIteration,
 		handleCancelIteration,
 		isCancelling,
 		handleOpenProjectFolder,

@@ -2,12 +2,13 @@
 
 use crate::AppState;
 use crate::TauriBackend;
+use crate::emit_checked;
 use cowork_core::domain::{Iteration, InheritanceMode, Project, IterationStatus};
 use cowork_core::llm::create_llm_client;
 use cowork_core::llm::config::load_config;
 use cowork_core::persistence::{IterationStore, ProjectStore, MemoryStore};
 use cowork_core::pipeline::IterationExecutor;
-use tauri::{Emitter, Manager, State, Window};
+use tauri::{Manager, State, Window};
 use std::sync::Arc;
 use serde::{Serialize, Deserialize};
 use tracing;
@@ -78,7 +79,7 @@ pub async fn gui_init_project(
     crate::tray::set_project_name(Some(project.name.clone()));
 
     // Emit event
-    let _ = window.emit("project_initialized", ());
+    emit_checked(window.app_handle(), "project_initialized", ());
 
     Ok(project_to_info(&project))
 }
@@ -153,7 +154,7 @@ pub async fn gui_create_iteration(
     project_store.add_iteration(&mut project, iteration.to_summary()).map_err(|e| e.to_string())?;
 
     // Emit event
-    let _ = window.emit("iteration_created", iteration.id.clone());
+    emit_checked(window.app_handle(), "iteration_created", iteration.id.clone());
 
     Ok(iteration_to_info(&iteration))
 }
@@ -182,6 +183,11 @@ pub async fn gui_execute_iteration(
     window: Window,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // 排队前置检查：执行槽被占用时不启动、不改状态、不误发 started。
+    if crate::reject_if_execution_busy(window.app_handle(), &iteration_id) {
+        return Ok(());
+    }
+
     let project_store = ProjectStore::new();
 
     let mut project = project_store.load().map_err(|e| e.to_string())?
@@ -191,6 +197,7 @@ pub async fn gui_execute_iteration(
     let interaction = Arc::new(TauriBackend::new(
         window.app_handle().clone(),
         state.pending_requests.clone(),
+        state.pending_meta.clone(),
     ));
 
     let executor = IterationExecutor::new(interaction);
@@ -202,7 +209,7 @@ pub async fn gui_execute_iteration(
         .map_err(|e| format!("Failed to create LLM client: {}", e))?;
 
     // Emit started event
-    let _ = window.emit("iteration_started", iteration_id.clone());
+    emit_checked(window.app_handle(), "iteration_started", iteration_id.clone());
     crate::tray::set_working(true);
 
     // Execute in background
@@ -213,18 +220,26 @@ pub async fn gui_execute_iteration(
         match executor.execute(&mut project, &iteration_id_clone, None, Some(model)).await {
             Ok(_) => {
                 crate::tray::set_working(false);
-                // A cancelled stage pauses the iteration and returns Ok, so the
-                // completion event would be a lie. Report the stop as a stop.
-                if cowork_core::cancellation::is_cancelled() {
-                    let _ = window_clone.emit("iteration_cancelled", iteration_id_clone);
+                // The disk is the source of truth. `StageResult::Cancelled` and
+                // a timed-out confirmation gate both pause + return Ok without
+                // setting the cancellation flag, so checking only the flag made
+                // the GUI announce "completed" while the file said "Paused".
+                let disk_status = cowork_core::persistence::IterationStore::new()
+                    .load(&iteration_id_clone)
+                    .map(|i| i.status)
+                    .ok();
+                let paused = disk_status == Some(cowork_core::domain::IterationStatus::Paused)
+                    || cowork_core::cancellation::is_cancelled();
+                if paused {
+                    emit_checked(&window_clone, "iteration_cancelled", iteration_id_clone);
                 } else {
-                    let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                    emit_checked(&window_clone, "iteration_completed", iteration_id_clone);
                     crate::commands::autonomy::notify_iteration_finished();
                 }
             }
             Err(e) => {
                 crate::tray::set_working(false);
-                let _ = window_clone.emit("iteration_failed", (iteration_id_clone, e.to_string()));
+                crate::report_execution_failure(&window_clone, &iteration_id_clone, &e);
             }
         }
     });
@@ -241,7 +256,7 @@ pub async fn gui_cancel_iteration(window: Window) -> Result<(), String> {
     cowork_core::cancellation::request_cancel("stopped by user");
     tracing::info!("[GUI] Cancellation requested by user");
 
-    let _ = window.emit("iteration_cancelling", ());
+    emit_checked(window.app_handle(), "iteration_cancelling", ());
     Ok(())
 }
 
@@ -251,6 +266,11 @@ pub async fn gui_continue_iteration(
     window: Window,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // 排队前置检查：执行槽被占用时不启动、不改状态、不误发 started。
+    if crate::reject_if_execution_busy(window.app_handle(), &iteration_id) {
+        return Ok(());
+    }
+
     let project_store = ProjectStore::new();
 
     let mut project = project_store.load().map_err(|e| e.to_string())?
@@ -260,6 +280,7 @@ pub async fn gui_continue_iteration(
     let interaction = Arc::new(TauriBackend::new(
         window.app_handle().clone(),
         state.pending_requests.clone(),
+        state.pending_meta.clone(),
     ));
 
     let executor = IterationExecutor::new(interaction);
@@ -271,7 +292,7 @@ pub async fn gui_continue_iteration(
         .map_err(|e| format!("Failed to create LLM client: {}", e))?;
 
     // Emit started event
-    let _ = window.emit("iteration_continued", iteration_id.clone());
+    emit_checked(window.app_handle(), "iteration_continued", iteration_id.clone());
     crate::tray::set_working(true);
 
     // Execute in background
@@ -284,17 +305,23 @@ pub async fn gui_continue_iteration(
             Ok(_) => {
                 crate::tray::set_working(false);
                 tracing::info!("[GUI] continue_iteration completed successfully");
-                if cowork_core::cancellation::is_cancelled() {
-                    let _ = window_clone.emit("iteration_cancelled", iteration_id_clone);
+                let disk_status = cowork_core::persistence::IterationStore::new()
+                    .load(&iteration_id_clone)
+                    .map(|i| i.status)
+                    .ok();
+                let paused = disk_status == Some(cowork_core::domain::IterationStatus::Paused)
+                    || cowork_core::cancellation::is_cancelled();
+                if paused {
+                    emit_checked(&window_clone, "iteration_cancelled", iteration_id_clone);
                 } else {
-                    let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                    emit_checked(&window_clone, "iteration_completed", iteration_id_clone);
                     crate::commands::autonomy::notify_iteration_finished();
                 }
             }
             Err(e) => {
                 crate::tray::set_working(false);
                 tracing::error!("[GUI] continue_iteration failed: {}", e);
-                let _ = window_clone.emit("iteration_failed", (iteration_id_clone, e.to_string()));
+                crate::report_execution_failure(&window_clone, &iteration_id_clone, &e);
             }
         }
     });
@@ -308,6 +335,11 @@ pub async fn gui_retry_iteration(
     window: Window,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // 排队前置检查：执行槽被占用时不启动、不改状态、不误发 started。
+    if crate::reject_if_execution_busy(window.app_handle(), &iteration_id) {
+        return Ok(());
+    }
+
     let project_store = ProjectStore::new();
 
     let mut project = project_store.load().map_err(|e| e.to_string())?
@@ -317,6 +349,7 @@ pub async fn gui_retry_iteration(
     let interaction = Arc::new(TauriBackend::new(
         window.app_handle().clone(),
         state.pending_requests.clone(),
+        state.pending_meta.clone(),
     ));
 
     let executor = IterationExecutor::new(interaction);
@@ -328,7 +361,7 @@ pub async fn gui_retry_iteration(
         .map_err(|e| format!("Failed to create LLM client: {}", e))?;
 
     // Emit started event
-    let _ = window.emit("iteration_retrying", iteration_id.clone());
+    emit_checked(window.app_handle(), "iteration_retrying", iteration_id.clone());
     crate::tray::set_working(true);
 
     // Execute in background
@@ -341,17 +374,23 @@ pub async fn gui_retry_iteration(
             Ok(_) => {
                 crate::tray::set_working(false);
                 tracing::info!("[GUI] retry_iteration completed successfully");
-                if cowork_core::cancellation::is_cancelled() {
-                    let _ = window_clone.emit("iteration_cancelled", iteration_id_clone);
+                let disk_status = cowork_core::persistence::IterationStore::new()
+                    .load(&iteration_id_clone)
+                    .map(|i| i.status)
+                    .ok();
+                let paused = disk_status == Some(cowork_core::domain::IterationStatus::Paused)
+                    || cowork_core::cancellation::is_cancelled();
+                if paused {
+                    emit_checked(&window_clone, "iteration_cancelled", iteration_id_clone);
                 } else {
-                    let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                    emit_checked(&window_clone, "iteration_completed", iteration_id_clone);
                     crate::commands::autonomy::notify_iteration_finished();
                 }
             }
             Err(e) => {
                 crate::tray::set_working(false);
                 tracing::error!("[GUI] retry_iteration failed: {}", e);
-                let _ = window_clone.emit("iteration_failed", (iteration_id_clone, e.to_string()));
+                crate::report_execution_failure(&window_clone, &iteration_id_clone, &e);
             }
         }
     });
@@ -377,7 +416,7 @@ pub async fn gui_delete_iteration(
     }
 
     // Emit event
-    let _ = window.emit("iteration_deleted", iteration_id);
+    emit_checked(window.app_handle(), "iteration_deleted", iteration_id);
 
     Ok(())
 }
@@ -521,12 +560,13 @@ pub async fn gui_regenerate_knowledge(
     let interaction = Arc::new(TauriBackend::new(
         window.app_handle().clone(),
         state.pending_requests.clone(),
+        state.pending_meta.clone(),
     ));
 
     let executor = IterationExecutor::new(interaction);
 
     // Emit started event
-    let _ = window.emit("knowledge_regeneration_started", iteration_id.clone());
+    emit_checked(window.app_handle(), "knowledge_regeneration_started", iteration_id.clone());
 
     // Execute in background
     let window_clone = window.app_handle().clone();
@@ -539,11 +579,11 @@ pub async fn gui_regenerate_knowledge(
         match executor.regenerate_iteration_knowledge(&iteration_id_clone, model).await {
             Ok(_) => {
                 tracing::info!("[GUI] Knowledge regeneration completed successfully");
-                let _ = window_clone.emit("knowledge_regeneration_completed", iteration_id_clone);
+                emit_checked(&window_clone, "knowledge_regeneration_completed", iteration_id_clone);
             }
             Err(e) => {
                 tracing::error!("[GUI] Knowledge regeneration failed: {}", e);
-                let _ = window_clone.emit("knowledge_regeneration_failed", (iteration_id_clone, e.to_string()));
+                emit_checked(&window_clone, "knowledge_regeneration_failed", (iteration_id_clone, e.to_string()));
             }
         }
         // `_inflight` drops here, *after* the event is emitted, so a panel that

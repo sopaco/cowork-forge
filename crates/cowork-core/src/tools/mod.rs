@@ -168,6 +168,89 @@ pub fn notify_tool_result(tool_name: &str, result: &Result<Value, AdkError>) {
     }
 }
 
+// ============================================================================
+// NotifiedTool — wraps a tool so its call/result are always visible
+// ============================================================================
+
+/// Wrap any ADK tool with `notify_tool_call` / `notify_tool_result`.
+///
+/// Some tools come from external crates (`adk_tool::ExitLoopTool`) and cannot
+/// be instrumented at their source. The wrapper forwards every trait method
+/// unchanged and only adds the two notifications around `execute`, so the
+/// wrapped tool's behaviour is bit-for-bit identical.
+pub struct NotifiedTool<T: adk_tool::Tool> {
+    inner: T,
+    tool_name: &'static str,
+}
+
+impl<T: adk_tool::Tool> NotifiedTool<T> {
+    pub fn new(inner: T, tool_name: &'static str) -> Self {
+        Self { inner, tool_name }
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: adk_tool::Tool> adk_tool::Tool for NotifiedTool<T> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    fn parameters_schema(&self) -> Option<Value> {
+        self.inner.parameters_schema()
+    }
+
+    fn declaration(&self) -> Value {
+        self.inner.declaration()
+    }
+
+    fn enhanced_description(&self) -> String {
+        self.inner.enhanced_description()
+    }
+
+    fn is_long_running(&self) -> bool {
+        self.inner.is_long_running()
+    }
+
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn response_schema(&self) -> Option<Value> {
+        self.inner.response_schema()
+    }
+
+    fn required_scopes(&self) -> &[&str] {
+        self.inner.required_scopes()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        self.inner.is_concurrency_safe()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
+    async fn execute(
+        &self,
+        ctx: std::sync::Arc<dyn adk_tool::ToolContext>,
+        args: Value,
+    ) -> adk_core::Result<Value> {
+        notify_tool_call(self.tool_name, &args);
+        let result = self.inner.execute(ctx, args).await;
+        notify_tool_result(self.tool_name, &result);
+        result
+    }
+}
+
 // Core tools
 pub mod file_tools;
 pub mod hitl_content_tools;

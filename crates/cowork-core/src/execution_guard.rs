@@ -20,6 +20,35 @@ struct ExecutionOwner {
 
 static EXECUTION_OWNER: Mutex<Option<ExecutionOwner>> = Mutex::new(None);
 
+/// 执行槽被占用时的结构化结果。
+///
+/// 排队是设计取舍，不是失败：命令层据此把「另一个迭代正在执行」呈现为
+/// 可等待、可重试的交互状态，而不是 `iteration_failed` + `Failed`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionBusy {
+    pub holder: String,
+    pub iteration_id: String,
+}
+
+impl std::fmt::Display for ExecutionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "execution already in progress: iteration '{}' is being executed by '{}'; \
+             only one iteration may execute at a time. Wait for it to finish \
+             (or pause/stop it) and try again.",
+            self.iteration_id, self.holder
+        )
+    }
+}
+
+impl std::error::Error for ExecutionBusy {}
+
+/// 从流水线返回的 `anyhow::Error` 中识别「执行槽被占用」。
+pub fn busy_info(err: &anyhow::Error) -> Option<ExecutionBusy> {
+    err.downcast_ref::<ExecutionBusy>().cloned()
+}
+
 /// Poison 容错的锁获取：持有者 panic 不应让后续执行永久卡死。
 fn lock_owner() -> std::sync::MutexGuard<'static, Option<ExecutionOwner>> {
     EXECUTION_OWNER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -40,18 +69,19 @@ impl ExecutionGuard {
     pub fn try_acquire(holder: &str, iteration_id: &str) -> anyhow::Result<Self> {
         let mut owner = lock_owner();
         if let Some(current) = owner.as_ref() {
-            anyhow::bail!(
-                "execution already in progress: iteration '{}' is being executed by '{}'; \
-                 only one iteration may execute at a time. Wait for it to finish \
-                 (or pause/stop it) and try again.",
-                current.iteration_id,
-                current.holder
-            );
+            return Err(ExecutionBusy {
+                holder: current.holder.clone(),
+                iteration_id: current.iteration_id.clone(),
+            }
+            .into());
         }
         *owner = Some(ExecutionOwner {
             holder: holder.to_string(),
             iteration_id: iteration_id.to_string(),
         });
+        // 把执行状态落到磁盘，供其它进程启动时识别，避免误 heal。
+        crate::execution_lease::acquire(iteration_id);
+
         Ok(Self {
             holder: holder.to_string(),
             iteration_id: iteration_id.to_string(),
@@ -67,6 +97,7 @@ impl Drop for ExecutionGuard {
             .is_some_and(|o| o.holder == self.holder && o.iteration_id == self.iteration_id);
         if is_self {
             *owner = None;
+            crate::execution_lease::release();
         }
     }
 }
@@ -110,7 +141,17 @@ mod tests {
         assert!(msg.contains("pipeline"), "error should name the holder: {}", msg);
         assert!(msg.contains("only one iteration"), "error should state the rule: {}", msg);
 
+        let busy = busy_info(&err).expect("conflict must be a structured busy result");
+        assert_eq!(busy.holder, "pipeline");
+        assert_eq!(busy.iteration_id, "iter-001");
+
         drop(guard);
+    }
+
+    #[test]
+    fn unrelated_errors_are_not_reported_as_busy() {
+        let err = anyhow::anyhow!("LLM request failed");
+        assert!(busy_info(&err).is_none());
     }
 
     #[test]

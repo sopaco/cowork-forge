@@ -127,6 +127,20 @@ async fn main() -> Result<()> {
         .with_env_filter(log_filter)
         .init();
 
+    // Surface tool calls in headless runs. The GUI installs its own callback
+    // in the Tauri setup hook; this one only affects the CLI process and does
+    // not change how `CliBackend` handles user interaction.
+    cowork_core::tools::set_tool_notify_callback(|tool_name, _args, is_call, result, _agent| {
+        if is_call {
+            println!("🔧 [tool] {}", tool_name);
+        } else {
+            // `result` is the serialized tool output (or the error text).
+            // Keep it bounded so a large artifact read does not flood the terminal.
+            let summary: String = result.chars().take(120).collect();
+            println!("   -> [{}] {}", tool_name, summary);
+        }
+    });
+
     // Dispatch to command handlers
     match cli.command {
         Commands::Iter { title, description, base, inherit } => {

@@ -120,6 +120,38 @@ export interface ProjectTemplate {
   config: TemplateConfig;
 }
 
+/** Outcome of `submit_input_response`. `delivered:false` is not an error. */
+export interface SubmitInputResult {
+  delivered: boolean;
+  status: string;
+  message: string;
+}
+
+/** Serialized `PendingInputRecord` from the Tauri side (snake_case). */
+export interface PendingInputRecord {
+  request_id: string;
+  iteration_id: string | null;
+  stage_name: string | null;
+  prompt: string;
+  options: { id: string; label: string; description?: string }[];
+  created_at: string;
+  expires_at: string;
+  timeout_seconds: number;
+  timeout_action: string;
+  timeout_hint: string;
+  recovery_hint: string;
+  status: string;
+}
+
+/** Serialized `ChatHistoryFile` from the Tauri side (snake_case). */
+export interface ChatHistoryFile {
+  schema_version: number;
+  iteration_id: string;
+  messages: unknown[];
+  omitted_count: number;
+  updated_at: string;
+}
+
 export interface PMAction {
   action_type: 'pm_goto_stage' | 'pm_create_iteration' | 'pm_start_app' | 'pm_open_folder' | 'pm_view_knowledge' | 'pm_view_artifacts' | 'pm_view_code';
   target_stage?: string;
@@ -234,14 +266,28 @@ const API = {
   },
   
   input: {
-    submit: (requestId: string, response: string, responseType: string): Promise<void> => 
+    submit: (requestId: string, response: string, responseType: string): Promise<SubmitInputResult> =>
       invoke('submit_input_response', { requestId, response, responseType }),
+    listPending: (): Promise<PendingInputRecord[]> =>
+      invoke('gui_get_pending_input_requests'),
+    dismiss: (requestId: string): Promise<void> =>
+      invoke('gui_dismiss_pending_input', { requestId }),
+    saveChatHistory: (iterationId: string, messagesJson: string, omittedCount: number): Promise<void> =>
+      invoke('gui_save_chat_history', { iterationId, messagesJson, omittedCount }),
+    loadChatHistory: (iterationId: string): Promise<ChatHistoryFile | null> =>
+      invoke('gui_load_chat_history', { iterationId }),
+    clearChatHistory: (iterationId: string): Promise<void> =>
+      invoke('gui_clear_chat_history', { iterationId }),
   },
   
   config: {
     get: (): Promise<AppConfig> => invoke('get_app_config'),
     save: (config: AppConfig): Promise<void> => invoke('save_app_config', { config }),
-    testConnection: (): Promise<{ success: boolean; message: string }> => invoke('test_llm_connection'),
+    // Rust `test_llm_connection(llm_config: LlmConfig)` 需要一个参数，并返回
+    // `Result<bool, String>`：拒绝时由 invoke 抛出真实错误，成功时为 true。
+    // 以前不带参数调用且声明成 `{success, message}`，任何情况下都不会成功。
+    testConnection: (llmConfig: AppConfig['llm']): Promise<boolean> =>
+      invoke('test_llm_connection', { llmConfig }),
     hasValid: (): Promise<boolean> => invoke('has_valid_config'),
   },
   

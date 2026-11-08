@@ -216,6 +216,36 @@ fn get_artifact_filename(stage_name: &str) -> Option<&'static str> {
     }
 }
 
+/// Emit the end-of-turn marker for a streaming sequence.
+///
+/// `content` is empty: this is a signal, not a chunk. The GUI uses it to flip
+/// `isStreaming` off (which enables the full rehype plugin set: GFM tables,
+/// code highlighting) and to make the next `is_first` a separate message.
+pub(crate) async fn end_stream(interaction: &Arc<dyn InteractiveBackend>, agent_name: &str) {
+    interaction
+        .send_streaming(String::new(), agent_name, false, false, true)
+        .await;
+}
+
+/// Publish a context-omission notice over the existing backend channel.
+///
+/// The Tauri backend recognises the `[CONTEXT_NOTICE:kind]` prefix and turns
+/// it into a structured `context_notice` event; the CLI simply prints it.
+async fn emit_context_notice(
+    interaction: &Arc<dyn InteractiveBackend>,
+    kind: &str,
+    message: &str,
+    stage_name: &str,
+) {
+    interaction
+        .show_message_with_context(
+            crate::interaction::MessageLevel::Info,
+            format!("[CONTEXT_NOTICE:{}] {}", kind, message),
+            MessageContext::new("Pipeline Controller").with_stage(stage_name),
+        )
+        .await;
+}
+
 /// Map internal agent names to user-friendly display names
 fn get_display_name(agent_name: &str) -> String {
     // Try to get agent name from registry first
@@ -272,6 +302,11 @@ pub async fn execute_stage_with_instruction_and_context(
     feedback: Option<&str>,
     extra_context: Option<&str>,
 ) -> StageResult {
+    // C01: turn boundaries. `stream_started` is reset after the main turn so
+    // the save-artifact follow-up becomes its own streaming message.
+    let mut stream_started = false;
+    let mut final_agent_name = String::new();
+    let result: StageResult = 'stage: {
     // Set iteration ID for data tools (V2 architecture)
     set_iteration_id(ctx.iteration.id.clone());
     clear_goto_stage_signal();
@@ -295,7 +330,7 @@ pub async fn execute_stage_with_instruction_and_context(
                 MessageContext::new(stage_name).with_stage(stage_name),
             )
             .await;
-        return StageResult::Cancelled(reason);
+        break 'stage StageResult::Cancelled(reason);
     }
 
     // Bounds "stuck forever". ADK's LlmAgent polls `is_cancelled()` before each
@@ -377,7 +412,7 @@ pub async fn execute_stage_with_instruction_and_context(
 
     let (agents, artifact_path) = match result {
         Ok(v) => v,
-        Err(e) => return StageResult::Failed(e),
+        Err(e) => break 'stage StageResult::Failed(e),
     };
     let agent = agents.main.clone();
     let writer = agents.writer.clone();
@@ -385,6 +420,7 @@ pub async fn execute_stage_with_instruction_and_context(
     // Get the actual agent name and map to user-friendly display name
     let internal_name = agent.name();
     let display_name = get_display_name(internal_name);
+    final_agent_name = display_name.clone();
     set_current_agent_name(&display_name);
 
     // Build the prompt. Whether this run continues an existing attempt is a
@@ -411,16 +447,36 @@ pub async fn execute_stage_with_instruction_and_context(
         session.reset_history();
     }
 
-    let prompt = if continuing {
+    // A continuation prompt injects no artifacts at all, so it has nothing to
+    // report. Previously the notice was derived from file sizes on disk, which
+    // made every resume/retry claim a preview that was never in the prompt.
+    let (mut prompt, previewed) = if continuing {
         tracing::info!(
             "[StageExecutor] Stage '{}' resuming inside its existing conversation ({})",
             stage_name,
             session.path().display()
         );
-        build_continuation_prompt(ctx, stage_name, feedback, extra_context)
+        (
+            build_continuation_prompt(ctx, stage_name, feedback, extra_context),
+            Vec::new(),
+        )
     } else {
         build_prompt(ctx, stage_name, feedback, extra_context)
     };
+
+    // C02: make silent context loss visible, both to the model and the user.
+    if let Some(notice) = session.context_notice() {
+        prompt.push_str(&format!("\n===== CONTEXT NOTICE =====\n{}\n", notice));
+        emit_context_notice(&interaction, "history_omitted", &notice, stage_name).await;
+    }
+    if !previewed.is_empty() {
+        let notice = format!(
+            "上游产物已降为预览（仅前 {} 字符）：{}；完整内容需通过对应 load 工具读取",
+            PREVIEW_MAX_CHARS,
+            previewed.join(", ")
+        );
+        emit_context_notice(&interaction, "artifact_preview", &notice, stage_name).await;
+    }
 
     // Execute agent - send start notification with user-friendly name
     let status_msg = if continuing {
@@ -466,10 +522,10 @@ pub async fn execute_stage_with_instruction_and_context(
                             MessageContext::new(&display_name).with_stage(stage_name),
                         )
                         .await;
-                    return StageResult::GotoStage(target_stage, reason);
+                    break 'stage StageResult::GotoStage(target_stage, reason);
                 }
             }
-            return StageResult::Failed(format!("Agent execution failed: {}", e));
+            break 'stage StageResult::Failed(format!("Agent execution failed: {}", e));
         }
     };
 
@@ -523,8 +579,10 @@ pub async fn execute_stage_with_instruction_and_context(
                             }
                             generated_text.push_str(&text);
                             turns.record(&event.author, &text);
+                            let is_first = !stream_started;
+                            stream_started = true;
                             interaction
-                                .send_streaming(text.clone(), &display_name, false)
+                                .send_streaming(text.clone(), &display_name, false, is_first, false)
                                 .await;
                         }
                     } else if event.tool_calls().is_empty() {
@@ -544,7 +602,11 @@ pub async fn execute_stage_with_instruction_and_context(
                         }
                         generated_text.push_str(&text);
                         turns.record(&event.author, &text);
-                        interaction.send_streaming(text, &display_name, false).await;
+                        let is_first = !stream_started;
+                        stream_started = true;
+                        interaction
+                            .send_streaming(text, &display_name, false, is_first, false)
+                            .await;
                     }
                 }
 
@@ -556,11 +618,14 @@ pub async fn execute_stage_with_instruction_and_context(
                             MessageContext::new(&display_name).with_stage(stage_name),
                         )
                         .await;
-                    return StageResult::GotoStage(target_stage, reason);
+                    break 'stage StageResult::GotoStage(target_stage, reason);
                 }
             }
             Err(e) => {
-                let err_msg = format!("{}", e);
+                // Transport errors can embed full MCP endpoint URLs, including
+                // API keys in the query string. Mask before the text reaches
+                // tracing, the GUI banner or the persisted chat transcript.
+                let err_msg = crate::tools::redact_credentials(&e.to_string());
                 if err_msg.contains("GOTO_STAGE_REQUESTED") {
                     if let Some((target_stage, reason)) = take_goto_stage_signal() {
                         interaction
@@ -570,14 +635,14 @@ pub async fn execute_stage_with_instruction_and_context(
                                 MessageContext::new(&display_name).with_stage(stage_name),
                             )
                             .await;
-                        return StageResult::GotoStage(target_stage, reason);
+                        break 'stage StageResult::GotoStage(target_stage, reason);
                     }
                 }
 
                 interaction
                     .show_message_with_context(
                         crate::interaction::MessageLevel::Error,
-                        format!("Stream error: {}", e),
+                        format!("Stream error: {}", err_msg),
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
@@ -593,6 +658,13 @@ pub async fn execute_stage_with_instruction_and_context(
                 stream_errors.push(err_msg);
             }
         }
+    }
+
+    // Close the main turn. The follow-up run (if any) then starts a fresh
+    // `is_first` sequence instead of being appended to this bubble.
+    if stream_started {
+        end_stream(&interaction, &display_name).await;
+        stream_started = false;
     }
 
     // ========================================================================
@@ -623,7 +695,7 @@ pub async fn execute_stage_with_instruction_and_context(
             )
             .await;
 
-        return StageResult::Cancelled(reason);
+        break 'stage StageResult::Cancelled(reason);
     }
 
     // The assistant's turn belongs in the conversation: this is what turns the
@@ -666,7 +738,7 @@ pub async fn execute_stage_with_instruction_and_context(
 
             if let Some(content) = saved_content {
                 if let Err(e) = validate_artifact_content(stage_name, &content) {
-                    return StageResult::Failed(e);
+                    break 'stage StageResult::Failed(e);
                 }
 
                 if stream_failed {
@@ -693,7 +765,7 @@ pub async fn execute_stage_with_instruction_and_context(
                             MessageContext::new(&display_name).with_stage(stage_name),
                         )
                         .await;
-                    return StageResult::NeedsRevision(feedback_msg);
+                    break 'stage StageResult::NeedsRevision(feedback_msg);
                 }
 
                 interaction
@@ -704,7 +776,7 @@ pub async fn execute_stage_with_instruction_and_context(
                     )
                     .await;
 
-                return StageResult::Success(Some(path.to_string_lossy().to_string()));
+                break 'stage StageResult::Success(Some(path.to_string_lossy().to_string()));
             }
 
             // No artifact on disk.
@@ -717,7 +789,7 @@ pub async fn execute_stage_with_instruction_and_context(
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
-                return StageResult::Failed(format!(
+                break 'stage StageResult::Failed(format!(
                     "Stage '{}' aborted with a stream error before saving its artifact: {}",
                     stage_name, summary
                 ));
@@ -728,7 +800,7 @@ pub async fn execute_stage_with_instruction_and_context(
                     "[StageExecutor] Agent produced no text output and no artifact was saved. total_events={}, text_events={}, tool_calls={}.",
                     event_count, text_event_count, tool_call_count
                 );
-                return StageResult::Failed(format!(
+                break 'stage StageResult::Failed(format!(
                     "Agent produced no text output and no artifact was saved ({} events, {} tool calls)",
                     event_count, tool_call_count
                 ));
@@ -763,7 +835,7 @@ pub async fn execute_stage_with_instruction_and_context(
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
-                return StageResult::Failed(format!(
+                break 'stage StageResult::Failed(format!(
                     "Stage '{}' aborted with a stream error: {}. {} file(s) were touched but the work is unverified.",
                     stage_name,
                     summary,
@@ -786,7 +858,7 @@ pub async fn execute_stage_with_instruction_and_context(
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
-                return StageResult::Failed(format!(
+                break 'stage StageResult::Failed(format!(
                     "Stage '{}' produced no file changes in the workspace ({} events, {} tool calls). \
                      The agent must actually create or modify files, not just describe the work.",
                     stage_name, event_count, tool_call_count
@@ -819,7 +891,7 @@ pub async fn execute_stage_with_instruction_and_context(
                         MessageContext::new(&display_name).with_stage(stage_name),
                     )
                     .await;
-                return StageResult::NeedsRevision(feedback_msg);
+                break 'stage StageResult::NeedsRevision(feedback_msg);
             }
 
             interaction
@@ -830,7 +902,7 @@ pub async fn execute_stage_with_instruction_and_context(
                 )
                 .await;
 
-            return StageResult::Success(None);
+            break 'stage StageResult::Success(None);
         }
     }
 
@@ -897,11 +969,11 @@ pub async fn execute_stage_with_instruction_and_context(
                             MessageContext::new(&display_name).with_stage(stage_name),
                         )
                         .await;
-                    return StageResult::GotoStage(target_stage, reason);
+                    break 'stage StageResult::GotoStage(target_stage, reason);
                 }
             }
             tracing::warn!("[StageExecutor] Follow-up agent run failed: {}", e);
-            return StageResult::Failed(format!(
+            break 'stage StageResult::Failed(format!(
                 "Agent completed but did not save artifact, and follow-up failed: {}", e
             ));
         }
@@ -933,7 +1005,11 @@ pub async fn execute_stage_with_instruction_and_context(
                     }
                     followup_text.push_str(&text);
                     followup_turns.record(&event.author, &text);
-                    interaction.send_streaming(text, &display_name, false).await;
+                    let is_first = !stream_started;
+                    stream_started = true;
+                    interaction
+                        .send_streaming(text, &display_name, false, is_first, false)
+                        .await;
                 }
                 if let Some((target_stage, reason)) = check_event_for_goto_stage(&event) {
                     interaction
@@ -943,7 +1019,7 @@ pub async fn execute_stage_with_instruction_and_context(
                             MessageContext::new(&display_name).with_stage(stage_name),
                         )
                         .await;
-                    return StageResult::GotoStage(target_stage, reason);
+                    break 'stage StageResult::GotoStage(target_stage, reason);
                 }
             }
             Err(e) => {
@@ -957,7 +1033,7 @@ pub async fn execute_stage_with_instruction_and_context(
                                 MessageContext::new(&display_name).with_stage(stage_name),
                             )
                             .await;
-                        return StageResult::GotoStage(target_stage, reason);
+                        break 'stage StageResult::GotoStage(target_stage, reason);
                     }
                 }
                 tracing::debug!("[StageExecutor] Follow-up stream error: {}", e);
@@ -977,7 +1053,7 @@ pub async fn execute_stage_with_instruction_and_context(
                 MessageContext::new(&display_name).with_stage(stage_name),
             )
             .await;
-        return StageResult::Cancelled(reason);
+        break 'stage StageResult::Cancelled(reason);
     }
 
     // Check artifact again after follow-up
@@ -986,7 +1062,7 @@ pub async fn execute_stage_with_instruction_and_context(
         && !content.trim().is_empty()
     {
         if let Err(e) = validate_artifact_content(stage_name, &content) {
-            return StageResult::Failed(e);
+            break 'stage StageResult::Failed(e);
         }
         if let Some(feedback_msg) = check_pending_critic_feedback(stage_name) {
             interaction
@@ -996,7 +1072,7 @@ pub async fn execute_stage_with_instruction_and_context(
                     MessageContext::new(&display_name).with_stage(stage_name),
                 )
                 .await;
-            return StageResult::NeedsRevision(feedback_msg);
+            break 'stage StageResult::NeedsRevision(feedback_msg);
         }
         tracing::info!(
             "[StageExecutor] Artifact saved after follow-up ({:?}, {} chars)",
@@ -1009,7 +1085,7 @@ pub async fn execute_stage_with_instruction_and_context(
                 MessageContext::new(&display_name).with_stage(stage_name),
             )
             .await;
-        return StageResult::Success(Some(artifact_path.to_string_lossy().to_string()));
+        break 'stage StageResult::Success(Some(artifact_path.to_string_lossy().to_string()));
     }
 
     tracing::warn!(
@@ -1041,7 +1117,7 @@ pub async fn execute_stage_with_instruction_and_context(
                     MessageContext::new(&display_name).with_stage(stage_name),
                 )
                 .await;
-            return StageResult::Success(Some(artifact_path.to_string_lossy().to_string()));
+            break 'stage StageResult::Success(Some(artifact_path.to_string_lossy().to_string()));
         }
     }
 
@@ -1058,15 +1134,32 @@ pub async fn execute_stage_with_instruction_and_context(
         "Agent completed but did not save artifact via {} tool.{}",
         save_tool_name, leak_hint
     ))
+    };
+
+    // Every exit path (Success / GotoStage / stream error / cancel /
+    // NeedsRevision / follow-up end) funnels through this single point.
+    if stream_started {
+        let agent = if final_agent_name.is_empty() {
+            "AI Agent".to_string()
+        } else {
+            final_agent_name
+        };
+        end_stream(&interaction, &agent).await;
+    }
+    result
 }
 
-/// Maximum characters for fully pre-injected artifacts.
-/// Artifacts below this size are injected in their entirety.
-const FULL_INJECTION_MAX_CHARS: usize = 12000;
+/// Budget for pre-injected upstream artifacts, in Unicode characters (not bytes).
+/// 16K chars keeps a full PRD/design/plan in the prompt on 512K-context models.
+/// Measuring UTF-8 bytes instead would shrink a Chinese document to ~5.5K chars,
+/// i.e. a regression against the old 12K-char limit. Artifacts up to this size
+/// are injected in their entirety.
+const FULL_INJECTION_MAX_CHARS: usize = 16 * 1024;
 
-/// Maximum characters for artifact previews when the artifact is too large
-/// to inject fully. The agent MUST use the load tool to get the full content.
-const PREVIEW_MAX_CHARS: usize = 2000;
+/// How much of an oversized artifact is shown before the agent must call the
+/// corresponding load tool. Kept at the same budget as full injection so an
+/// over-budget document still gets a 16K-char window instead of a 2K-char stub.
+const PREVIEW_MAX_CHARS: usize = 16 * 1024;
 
 /// Get truncated message in current language
 fn get_truncated_message() -> String {
@@ -1144,13 +1237,17 @@ fn load_artifact_content(ctx: &PipelineContext, artifact_name: &str) -> Option<S
     None
 }
 
-/// Build prompt with iteration context and pre-injected artifacts
+/// Build prompt with iteration context and pre-injected artifacts.
+///
+/// Returns the prompt together with the artifacts that had to be injected as
+/// previews *in this turn*. The caller uses that list for the user-facing
+/// notice, keeping the notice tied to what actually went into the prompt.
 fn build_prompt(
     ctx: &PipelineContext,
     stage_name: &str,
     feedback: Option<&str>,
     extra_context: Option<&str>,
-) -> String {
+) -> (String, Vec<&'static str>) {
     let mut prompt = format!(
         "You are working on iteration #{} - '{}'.\n",
         ctx.iteration.number, ctx.iteration.title
@@ -1437,7 +1534,7 @@ fn build_prompt(
     let lang_instruction = get_language_instruction();
     prompt.push_str(&format!("\n{}\n", lang_instruction));
 
-    prompt
+    (prompt, preview_artifacts)
 }
 
 /// Build the prompt for a turn that continues an existing conversation.
@@ -2376,7 +2473,11 @@ All acceptance tests pass and the build is clean.
 
         let ctx = test_context(&workspace);
 
-        let first_turn = build_prompt(&ctx, "prd", None, None);
+        let (first_turn, previews) = build_prompt(&ctx, "prd", None, None);
+        assert!(
+            previews.is_empty(),
+            "a small artifact is injected in full and must not raise a preview notice"
+        );
         assert!(
             first_turn.contains("A task board with columns"),
             "the first turn must carry the upstream artifact"
@@ -2398,6 +2499,47 @@ All acceptance tests pass and the build is clean.
         );
     }
 
+    // ------------------------------------------------------------------
+    // Upstream artifact injection budget (C02)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn artifact_at_injection_budget_is_preloaded_in_full() {
+        let content = "x".repeat(FULL_INJECTION_MAX_CHARS);
+        let block = format_artifact_block("PRD Document", &content, "load_prd_doc()");
+
+        assert!(
+            block.contains("PRE-LOADED"),
+            "an artifact at the 16K budget must not be downgraded to a preview"
+        );
+        assert!(block.contains(", complete)"));
+        assert!(!block.contains("PREVIEW"));
+        assert!(block.contains(&content), "the full document must be present");
+    }
+
+    #[test]
+    fn artifact_over_budget_gets_full_preview_and_load_instruction() {
+        let head = "a".repeat(PREVIEW_MAX_CHARS);
+        let tail = "b".repeat(64);
+        let content = format!("{head}{tail}");
+        let block = format_artifact_block("PRD Document", &content, "load_prd_doc()");
+
+        assert!(
+            block.contains("PREVIEW"),
+            "an over-budget artifact must still be marked as a preview"
+        );
+        assert!(block.contains(&head), "the whole 16K preview must be present");
+        assert!(
+            !block.contains(&tail),
+            "content beyond the preview budget must be omitted"
+        );
+        assert!(
+            block.contains("load_prd_doc()"),
+            "the agent must be told to load the full document"
+        );
+        assert!(block.contains(&PREVIEW_MAX_CHARS.to_string()));
+    }
+
     #[test]
     fn first_turn_prompt_carries_the_iteration_goal() {
         let dir = TempDir::new().unwrap();
@@ -2405,9 +2547,50 @@ All acceptance tests pass and the build is clean.
         std::fs::create_dir_all(&workspace).unwrap();
         let ctx = test_context(&workspace);
 
-        let prompt = build_prompt(&ctx, "idea", None, None);
+        let prompt = build_prompt(&ctx, "idea", None, None).0;
         assert!(prompt.contains("Build a task board"));
         assert!(prompt.contains("save_idea"));
+    }
+
+    #[test]
+    fn preview_notice_tracks_only_artifacts_injected_this_turn() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let ctx = test_context(&workspace);
+
+        // Exactly at the budget: injected complete, so no notice is warranted.
+        std::fs::write(
+            artifacts.join("idea.md"),
+            "x".repeat(FULL_INJECTION_MAX_CHARS),
+        )
+        .unwrap();
+        let (prompt, previews) = build_prompt(&ctx, "prd", None, None);
+        assert!(previews.is_empty(), "an at-budget artifact is complete");
+        assert!(prompt.contains("PRE-LOADED"));
+
+        // One character over: this turn really did inject only a preview.
+        std::fs::write(
+            artifacts.join("idea.md"),
+            "x".repeat(FULL_INJECTION_MAX_CHARS + 1),
+        )
+        .unwrap();
+        let (prompt, previews) = build_prompt(&ctx, "prd", None, None);
+        assert_eq!(previews, vec!["idea.md"]);
+        assert!(prompt.contains("PREVIEW:"));
+
+        // check_report.md is over budget but build_prompt never injects it.
+        // The old disk-size scan listed it anyway; the notice must not.
+        std::fs::write(
+            artifacts.join("check_report.md"),
+            "y".repeat(FULL_INJECTION_MAX_CHARS + 1),
+        )
+        .unwrap();
+        let (_, check_previews) = build_prompt(&ctx, "check", None, None);
+        assert!(check_previews.contains(&"idea.md"));
+        assert!(!check_previews.contains(&"check_report.md"));
     }
 
     #[test]

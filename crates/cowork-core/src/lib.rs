@@ -34,6 +34,7 @@ pub mod interaction;
 
 // Execution exclusivity (same-time single iteration execution)
 pub mod execution_guard;
+pub mod execution_lease;
 
 // Cooperative cancellation (plugs into ADK's InvocationContext::is_cancelled)
 pub mod cancellation;

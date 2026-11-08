@@ -103,6 +103,14 @@ impl IterationStore {
         if crate::execution_guard::is_execution_in_progress() {
             return Ok(Vec::new());
         }
+        // 本进程无 guard 只证明本进程空闲。多项目是多进程，另一个进程
+        // 可能正持有执行槽；有有效租约时不得把它的 Running 改判为 Paused。
+        if crate::execution_lease::another_process_may_be_executing() {
+            tracing::warn!(
+                "[Persistence] skipped healing: another process holds an active execution lease"
+            );
+            return Ok(Vec::new());
+        }
 
         let mut healed = Vec::new();
         for mut iteration in self.load_all()? {

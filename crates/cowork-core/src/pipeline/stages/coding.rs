@@ -5,7 +5,7 @@ use crate::interaction::{InteractiveBackend, MessageContext, MessageLevel};
 use crate::llm::config::load_config;
 use crate::pipeline::{PipelineContext, Stage, StageResult};
 use crate::instructions::coding::CODING_ACTOR_INSTRUCTION;
-use crate::pipeline::stage_executor::{execute_stage_with_instruction, execute_stage_with_instruction_and_context};
+use crate::pipeline::stage_executor::{end_stream, execute_stage_with_instruction, execute_stage_with_instruction_and_context};
 use crate::acp::AgentMessage;
 
 /// Coding Stage - Generate code implementation using Agent with Instructions + Tools
@@ -152,6 +152,9 @@ impl CodingStage {
         let completed_notify_clone = completed_notify.clone();
 
         let message_handle = tokio::spawn(async move {
+            // One external-agent run is one streaming turn: the first non-empty
+            // chunk is `is_first`, and the loop exit emits `is_last`.
+            let mut stream_started = false;
             loop {
                 tokio::select! {
                     msg = messages.recv() => {
@@ -161,8 +164,10 @@ impl CodingStage {
                                 // chunks into a single collapsible thinking message.
                                 // No truncation, no prefix labels.
                                 if !text.is_empty() {
+                                    let is_first = !stream_started;
+                                    stream_started = true;
                                     interaction_clone
-                                        .send_streaming(text, AGENT_NAME_EXTERNAL, true)
+                                        .send_streaming(text, AGENT_NAME_EXTERNAL, true, is_first, false)
                                         .await;
                                 }
                             }
@@ -172,8 +177,10 @@ impl CodingStage {
                                 // no "📝 Output:" prefix (that prefix was the cause of the
                                 // ugly duplicated labels mid-paragraph reported by users).
                                 if !text.is_empty() {
+                                    let is_first = !stream_started;
+                                    stream_started = true;
                                     interaction_clone
-                                        .send_streaming(text, AGENT_NAME_EXTERNAL, false)
+                                        .send_streaming(text, AGENT_NAME_EXTERNAL, false, is_first, false)
                                         .await;
                                 }
                             }
@@ -212,6 +219,10 @@ impl CodingStage {
                         interaction_clone.show_message_with_context(MessageLevel::Info, "⏳ Waiting for agent...".to_string(), ctx_external.clone()).await;
                     }
                 }
+            }
+            // Close the turn on every loop exit (Completed / channel closed).
+            if stream_started {
+                end_stream(&interaction_clone, AGENT_NAME_EXTERNAL).await;
             }
         });
 

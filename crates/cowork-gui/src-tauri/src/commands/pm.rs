@@ -3,13 +3,14 @@
 
 use crate::AppState;
 use crate::TauriBackend;
+use crate::emit_checked;
 use cowork_core::persistence::IterationStore;
 use cowork_core::pipeline::IterationExecutor;
 use cowork_core::persistence::ProjectStore;
 use cowork_core::llm::{load_config, create_llm_client};
 use cowork_core::{PMAgentStreamCallback, PMAgentAction, execute_pm_agent_message_streaming};
 use std::sync::Arc;
-use tauri::{Emitter, Manager, State, Window};
+use tauri::{Manager, State, Window};
 use async_trait::async_trait;
 
 // ============================================================================
@@ -26,7 +27,7 @@ impl PMAgentStreamCallback for TauriStreamCallback {
         // Update tray icon to reflect PM Agent activity
         crate::tray::set_current_agent(Some("PM Agent".to_string()));
 
-        let _ = self.window.emit("agent_streaming", serde_json::json!({
+        emit_checked(&self.window, "agent_streaming", serde_json::json!({
             "content": text,
             "agent_name": "PM Agent",
             "is_thinking": false,
@@ -80,7 +81,7 @@ pub async fn pm_send_message(
             "needs_restart": false
         });
         
-        let _ = window.emit("pm_message", &result);
+        emit_checked(window.app_handle(), "pm_message", &result);
         return Ok(result);
     }
     
@@ -114,7 +115,7 @@ pub async fn pm_send_message(
                     .unwrap_or(target_stage.as_str());
                 
                 // Send action prompt via streaming
-                let _ = window.emit("agent_streaming", serde_json::json!({
+                emit_checked(window.app_handle(), "agent_streaming", serde_json::json!({
                     "content": format!("\n\n点击下方按钮确认跳转到 **{}**：", stage_name),
                     "agent_name": "PM Agent",
                     "is_thinking": false,
@@ -130,10 +131,10 @@ pub async fn pm_send_message(
             }
             PMAgentAction::CreateIteration { iteration_id, title, description: _, inheritance: _ } => {
                 // Emit iteration_created event
-                let _ = window.emit("iteration_created", iteration_id);
+                emit_checked(window.app_handle(), "iteration_created", iteration_id);
                 
                 // Send action prompt via streaming
-                let _ = window.emit("agent_streaming", serde_json::json!({
+                emit_checked(window.app_handle(), "agent_streaming", serde_json::json!({
                     "content": format!("\n\n我已经创建了新迭代 **{}**。\n\n点击下方按钮启动新迭代：", title),
                     "agent_name": "PM Agent",
                     "is_thinking": false,
@@ -152,7 +153,7 @@ pub async fn pm_send_message(
     }).collect();
     
     // Send stream end signal
-    let _ = window.emit("agent_streaming", serde_json::json!({
+    emit_checked(window.app_handle(), "agent_streaming", serde_json::json!({
         "content": "",
         "agent_name": "PM Agent",
         "is_thinking": false,
@@ -163,14 +164,14 @@ pub async fn pm_send_message(
     // If no content was generated, send a fallback
     if result.message.is_empty() {
         let fallback = "抱歉，我没有理解你的请求。你可以尝试告诉我想做什么，比如「帮我修改代码」或「重新检查项目」。";
-        let _ = window.emit("agent_streaming", serde_json::json!({
+        emit_checked(window.app_handle(), "agent_streaming", serde_json::json!({
             "content": fallback,
             "agent_name": "PM Agent",
             "is_thinking": false,
             "is_first": true,
             "is_last": false
         }));
-        let _ = window.emit("agent_streaming", serde_json::json!({
+        emit_checked(window.app_handle(), "agent_streaming", serde_json::json!({
             "content": "",
             "agent_name": "PM Agent",
             "is_thinking": false,
@@ -181,7 +182,7 @@ pub async fn pm_send_message(
     
     // Send actions if any
     if !actions.is_empty() {
-        let _ = window.emit("pm_actions", serde_json::json!({
+        emit_checked(window.app_handle(), "pm_actions", serde_json::json!({
             "actions": actions
         }));
     }
@@ -205,6 +206,10 @@ pub async fn pm_restart_iteration(
     window: Window,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // 排队前置检查：不在执行槽被占用时改写迭代状态或全局 iteration id。
+    if crate::reject_if_execution_busy(window.app_handle(), &iteration_id) {
+        return Ok(());
+    }
     let store = IterationStore::new();
     let mut iter = store.load(&iteration_id).map_err(|e| e.to_string())?;
 
@@ -252,12 +257,13 @@ pub async fn pm_restart_iteration(
     let interaction = Arc::new(TauriBackend::new(
         window.app_handle().clone(),
         state.pending_requests.clone(),
+        state.pending_meta.clone(),
     ));
 
     let executor = IterationExecutor::new(interaction);
 
     // Emit started event
-    let _ = window.emit("iteration_started", iteration_id.clone());
+    emit_checked(window.app_handle(), "iteration_started", iteration_id.clone());
     crate::tray::set_working(true);
 
     // Execute in background
@@ -272,13 +278,13 @@ pub async fn pm_restart_iteration(
             Ok(_) => {
                 crate::tray::set_working(false);
                 println!("[PM] goto_stage completed successfully");
-                let _ = window_clone.emit("iteration_completed", iteration_id_clone);
+                emit_checked(&window_clone, "iteration_completed", iteration_id_clone);
                 crate::commands::autonomy::notify_iteration_finished();
             }
             Err(e) => {
                 crate::tray::set_working(false);
                 println!("[PM] goto_stage failed: {}", e);
-                let _ = window_clone.emit("iteration_failed", (iteration_id_clone, e.to_string()));
+                crate::report_execution_failure(&window_clone, &iteration_id_clone, &e);
             }
         }
     });

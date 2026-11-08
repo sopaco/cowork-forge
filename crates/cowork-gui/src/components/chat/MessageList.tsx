@@ -55,6 +55,14 @@ interface MessageListProps {
   onActionClick?: (action: PMAction) => void;
 }
 
+// 工具结果此前只显示工具名与成功/失败，用户无法判断工具到底返回了什么。
+// 做单行化 + 240 字符截断，摘要展示与首帧行高估算共用同一算法，避免
+// 估算值与 ResizeObserver 实测值偏差过大导致列表跳动。
+const summarizeToolResult = (result: string, max = 240): string => {
+  const flat = (result || '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+};
+
 // 估算每条消息行高 —— 仅在真实高度尚未测得时作为占位值。
 // 注意：Markdown 渲染后的真实高度无法靠字数推算（代码块、表格、列表换行都会影响），
 // 所以这个估算只用于首帧；真实高度由 ResizeObserver 实测后回写给 itemSize（见 RowSlot）。
@@ -78,9 +86,13 @@ const estimateItemSize = (msg: ChatMessage | undefined, containerWidth: number):
       const argsHeight = argLines > 0 ? Math.min(96, 16 + argLines * 18) : 0;
       return 46 + argsHeight;
     }
-    case 'tool_result':
-      // 行 padding 16 + 条目行高 18
-      return 34;
+    case 'tool_result': {
+      const result = (msg as { result?: string }).result || '';
+      const summary = summarizeToolResult(result);
+      const lines = summary ? Math.ceil(summary.length / 80) : 0;
+      // 行 padding 16 + 条目行高 18 + 摘要区（padding 16 + 行高 18，最多 96px）
+      return 34 + (lines > 0 ? Math.min(96, 16 + lines * 18) : 0);
+    }
     case 'thinking':
       return (msg as ThinkingMessage).isExpanded ? 248 : 48;
     case 'error':
@@ -128,6 +140,10 @@ const contentSignature = (msg: ChatMessage): string => {
       const args = (msg as ToolCallMessage).arguments || {};
       const text = JSON.stringify(args);
       return `${text.length}:${text.slice(-24)}`;
+    }
+    case 'tool_result': {
+      const r = (msg as { result?: string }).result ?? '';
+      return `${r.length}:${r.slice(-24)}`;
     }
     case 'thinking': {
       const c = (msg as { content: string }).content ?? '';
@@ -230,14 +246,36 @@ const ToolCallMessageItem = memo<{ message: ToolCallMessage }>(({ message }) => 
 ));
 
 // ---- Tool Result Message ----
-const ToolResultMessageItem = memo<{ message: ToolResultMessage }>(({ message }) => (
-  <div className={`chat-msg-row chat-msg-tool-result ${message.success ? 'chat-tool-success' : 'chat-tool-fail'}`}>
-    <div className="chat-tool-result-bar">
-      <span className="chat-tool-result-icon">{message.success ? '✓' : '✗'}</span>
-      <span className="chat-tool-result-name">{message.toolName}</span>
+const ToolResultMessageItem = memo<{ message: ToolResultMessage }>(({ message }) => {
+  const summary = summarizeToolResult(message.result);
+  return (
+    <div className={`chat-msg-row chat-msg-tool-result ${message.success ? 'chat-tool-success' : 'chat-tool-fail'}`}>
+      <div className="chat-tool-result-bar">
+        <span className="chat-tool-result-icon">{message.success ? '✓' : '✗'}</span>
+        <span className="chat-tool-result-name">{message.toolName}</span>
+      </div>
+      {summary && (
+        <div
+          className="chat-tool-result-summary"
+          title={message.result || ''}
+          style={{
+            margin: '4px 0 0 22px',
+            padding: '4px 8px',
+            fontSize: '12px',
+            lineHeight: '18px',
+            color: 'var(--text-muted, #888)',
+            background: 'var(--bg-subtle, rgba(127, 127, 127, 0.08))',
+            borderRadius: 4,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          }}
+        >
+          {summary}
+        </div>
+      )}
     </div>
-  </div>
-));
+  );
+});
 
 // ---- Agent Message ----
 const AgentMessageItem = memo<{ message: ChatMessage }>(({ message }) => {

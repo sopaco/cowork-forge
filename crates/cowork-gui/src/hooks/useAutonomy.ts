@@ -1,20 +1,16 @@
 import { useEffect } from 'react';
 import { App as AntApp } from 'antd';
 import {
-	ensureAutonomyEventsBound,
 	selectAutonomyRunning,
 	useAutonomyStore
 } from '../stores/autonomyStore';
 
 /**
- * 自主模式状态与操作。
+ * 自主模式状态与操作（纯展示层）。
  *
- * 状态本体在全局 store（`stores/autonomyStore.ts`），这里只做两件事：
- * 1. 把 antd 的 message 注入 store（store 里不能调 hook）
- * 2. 订阅应用级事件 + 调研中轮询兜底
- *
- * 之所以不放组件 useState：面板挂在迭代页，切 tab 会卸载组件，
- * 组件内状态随之消失——用户会看到"调研跑完了但建议列表空了"。
+ * 状态本体在全局 store（`stores/autonomyStore.ts`）。事件绑定与轮询兜底
+ * 已提升到 `useAutonomyBootstrap`（App 级挂载），这里只注入 antd message，
+ * 避免面板挂载 / 卸载导致事件绑定失效或双重轮询。
  */
 export function useAutonomy() {
 	const { message } = AntApp.useApp();
@@ -35,23 +31,6 @@ export function useAutonomy() {
 			else message.error(text);
 		});
 	}, [message]);
-
-	// 事件绑定（应用级一次性）+ 拉取最新状态
-	useEffect(() => {
-		ensureAutonomyEventsBound();
-		useAutonomyStore.getState().refresh();
-	}, []);
-
-	// 轮询后端状态：事件在极端情况下可能丢失，轮询兜底。
-	// 运行中 2s 一次（进度要跟手），空闲 15s 一次（能发现后台触发的调研，
-	// 否则宿主自己跑的那一轮在界面上是隐形的）。
-	useEffect(() => {
-		const interval = running ? 2000 : 15000;
-		const timer = setInterval(() => {
-			useAutonomyStore.getState().refreshStatus();
-		}, interval);
-		return () => clearInterval(timer);
-	}, [running]);
 
 	return {
 		status,

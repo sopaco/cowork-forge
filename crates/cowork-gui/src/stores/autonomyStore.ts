@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { listen } from '@tauri-apps/api/event';
+import { useAgentStore } from './agentStore';
 import autonomyApi from '../api/autonomy';
 import type {
 	AutonomyConfig,
@@ -300,6 +301,8 @@ export function ensureAutonomyEventsBound(): void {
 	const bind = <T,>(event: string, handler: (payload: T) => void) => {
 		listen<T>(event, e => handler(e.payload)).catch(error => {
 			console.warn(`[autonomy] 监听 ${event} 失败`, error);
+			// 事件订阅失败必须让用户看见，否则调研静默失联、界面一片正常。
+			useAgentStore.getState().recordEventFailure(event);
 		});
 	};
 

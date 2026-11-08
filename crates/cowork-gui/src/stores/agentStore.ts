@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { message as antdMessage } from 'antd';
 import API from '../api';
 
 export interface ThinkingMessage {
@@ -57,6 +58,19 @@ export interface InputRequest {
   artifactType?: string;
   isFeedbackMode?: boolean;
   feedbackPrompt?: string;
+  /** Metadata carried by the structured `input_request` event (C03). */
+  iterationId?: string | null;
+  stageName?: string | null;
+  createdAt?: string;
+  expiresAt?: string;
+  timeoutSeconds?: number;
+  timeoutAction?: string;
+  timeoutHint?: string;
+  recoveryHint?: string;
+  /** Workspace-relative path of the artifact produced by this stage. */
+  artifactUrl?: string;
+  /** pending | answered | timeout | cancelled | orphaned | dismissed */
+  status?: string;
 }
 
 export interface InputOption {
@@ -66,6 +80,27 @@ export interface InputOption {
 }
 
 export type ChatMode = 'disabled' | 'pipeline' | 'pm_agent';
+
+/** 排队是设计取舍：同一时刻只有一个迭代执行，界面据此分派事件。 */
+export interface ExecutionScope {
+  /** 正在执行的迭代 id；null 表示空闲。 */
+  activeIterationId: string | null;
+  /** 最近一次「本次请求需等待」的提示；null 表示无待提示。 */
+  busy: {
+    requestedIterationId: string | null;
+    busyIterationId: string | null;
+    holder: string | null;
+  } | null;
+}
+
+/** Stage-level progress reported by `ProgressInfo` (C01). */
+export interface ProgressState {
+  current: number;
+  total: number;
+  message: string;
+  stageId?: string | null;
+  stageLabel?: string | null;
+}
 
 interface AgentState {
   messages: ChatMessage[];
@@ -77,6 +112,22 @@ interface AgentState {
   chatMode: ChatMode;
   pmProcessing: boolean;
   pendingPMActions: PMAction[] | null;
+  /** Number of early messages omitted when the transcript was persisted (C02). */
+  omittedCount: number;
+  /** Event names whose emit/listen binding failed (C01). */
+  eventHealth: { failed: string[] };
+  /** Latest stage-level progress tick (C01). */
+  progress: ProgressState | null;
+  /** Execution scope for queueing semantics. */
+  executionScope: ExecutionScope;
+
+  setOmittedCount: (count: number) => void;
+  recordEventFailure: (name: string) => void;
+  clearEventFailures: () => void;
+  setProgress: (progress: ProgressState | null) => void;
+  setActiveExecution: (iterationId: string | null) => void;
+  setExecutionBusy: (busy: ExecutionScope['busy']) => void;
+  clearExecutionBusy: () => void;
 
   addMessage: (message: ChatMessage) => void;
   setMessages: (messages: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => void;
@@ -100,7 +151,8 @@ interface AgentState {
   /** 将 pending 的 PM actions 附加到最后一条 pm_agent 消息 */
   flushPendingPMActions: () => void;
 
-  submitInput: (response: string, responseType: string) => Promise<void>;
+  /** Resolves to `true` only when the response was actually delivered. */
+  submitInput: (response: string, responseType: string) => Promise<boolean>;
   sendPMMessage: (iterationId: string, message: string) => Promise<void>;
   loadPMWelcomeMessage: (iterationId: string) => Promise<void>;
 }
@@ -115,6 +167,41 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   chatMode: 'disabled',
   pmProcessing: false,
   pendingPMActions: null,
+  omittedCount: 0,
+  eventHealth: { failed: [] },
+  progress: null,
+  executionScope: { activeIterationId: null, busy: null },
+
+  setOmittedCount: (count) => {
+    set({ omittedCount: count });
+  },
+
+  recordEventFailure: (name) => {
+    set((state) => {
+      if (state.eventHealth.failed.includes(name)) return state;
+      return { eventHealth: { failed: [...state.eventHealth.failed, name] } };
+    });
+  },
+
+  clearEventFailures: () => {
+    set({ eventHealth: { failed: [] } });
+  },
+
+  setProgress: (progress) => {
+    set({ progress });
+  },
+
+  setActiveExecution: (iterationId) => {
+    set((state) => ({ executionScope: { ...state.executionScope, activeIterationId: iterationId } }));
+  },
+
+  setExecutionBusy: (busy) => {
+    set((state) => ({ executionScope: { ...state.executionScope, busy } }));
+  },
+
+  clearExecutionBusy: () => {
+    set((state) => ({ executionScope: { ...state.executionScope, busy: null } }));
+  },
 
   addMessage: (message) => {
     set((state) => ({ messages: [...state.messages, message] }));
@@ -294,10 +381,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   submitInput: async (response, responseType) => {
     const { inputRequest } = get();
-    if (!inputRequest) return;
+    if (!inputRequest) return false;
 
-    await API.input.submit(inputRequest.requestId, response, responseType);
-    set({ inputRequest: null });
+    const result = await API.input.submit(inputRequest.requestId, response, responseType);
+    if (result.delivered) {
+      // Only a genuinely delivered response closes the confirmation gate.
+      set({ inputRequest: null });
+      return true;
+    }
+    // Stale / duplicate / timed-out request: keep the gate and the user's
+    // text intact, and explain what to do instead of showing a phantom bubble.
+    antdMessage.warning(result.message || 'This request is no longer active.');
+    return false;
   },
 
   sendPMMessage: async (iterationId, message) => {

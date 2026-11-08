@@ -22,7 +22,8 @@ import {
 
 import { useProjectStore, useAgentStore, useUIStore } from './stores';
 import { LoadingScreen, StatusBadge } from './components/common';
-import { useAppEvents, usePMAgent, useIterationActions, useChatInput } from './hooks';
+import { useAppEvents, usePMAgent, useIterationActions, useChatInput, useAutonomyBootstrap } from './hooks';
+import { bindChatPersistence } from './services/chatHistory';
 
 import type { ChatMode, PMAction, PMAgentMessage, ChatMessage } from './stores';
 
@@ -85,10 +86,16 @@ function App() {
 
 	// Custom hooks
 	useAppEvents(userInput, setUserInput);
+	// Application-level bindings: chat persistence and autonomy events/polling
+	// must not depend on which panel happens to be mounted.
+	useAutonomyBootstrap();
+	useEffect(() => bindChatPersistence(), []);
 	const { handlePMSendMessage, handlePMAction } = usePMAgent();
 	const {
 		handleSelectIteration,
 		handleExecuteIteration,
+		handleContinueIteration,
+		handleRetryIteration,
 		handleCancelIteration,
 		isCancelling,
 		handleOpenProjectFolder,
@@ -349,28 +356,40 @@ function App() {
 					{currentIteration && (
 						<>
 							<StatusBadge status={currentIteration.status} />
-							{isIterationRunning ? (
-								<Button danger icon={<StopOutlined />} onClick={handleCancelIteration} loading={isCancelling}>
-									{isCancelling ? 'Stopping' : 'Stop'}
-								</Button>
-							) : (
-								(currentIteration.status === 'Draft' || currentIteration.status === 'Paused') && (
-									<Button
-										type="primary"
-										icon={
-											currentIteration.status === 'Draft' ? (
-												<PlayCircleOutlined />
-											) : (
-												<ReloadOutlined />
-											)
-										}
-										onClick={handleExecuteIteration}
-										loading={isProcessing}
-									>
-										{currentIteration.status === 'Draft' ? 'Start Iteration' : 'Continue'}
-									</Button>
-								)
-							)}
+						{isIterationRunning ? (
+							<Button danger icon={<StopOutlined />} onClick={handleCancelIteration} loading={isCancelling}>
+								{isCancelling ? 'Stopping' : 'Stop'}
+							</Button>
+						) : currentIteration.status.toLowerCase() === 'paused' ? (
+							<Button
+								type="primary"
+								icon={<ReloadOutlined />}
+								onClick={handleContinueIteration}
+								loading={isProcessing}
+								title="本轮已暂停，未丢失；从当前阶段恢复"
+							>
+								Continue
+							</Button>
+						) : currentIteration.status.toLowerCase() === 'failed' ? (
+							<Button
+								type="primary"
+								icon={<ReloadOutlined />}
+								onClick={handleRetryIteration}
+								loading={isProcessing}
+								title="重跑当前阶段"
+							>
+								Retry
+							</Button>
+						) : currentIteration.status.toLowerCase() === 'draft' ? (
+							<Button
+								type="primary"
+								icon={<PlayCircleOutlined />}
+								onClick={handleExecuteIteration}
+								loading={isProcessing}
+							>
+								Start Iteration
+							</Button>
+						) : null}
 						</>
 					)}
 				</div>

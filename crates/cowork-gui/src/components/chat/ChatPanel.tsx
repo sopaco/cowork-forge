@@ -3,8 +3,19 @@ import { Spin, Tag, message } from 'antd';
 import { MessageList } from './MessageList';
 import { InputArea } from './InputArea';
 import type { ChatMessage, InputRequest, InputOption, PMAction } from '../../stores';
+import { useAgentStore, useProjectStore } from '../../stores';
 import { useConfigStore } from '../../stores/configStore';
 import avatarPm from '../../assets/avatars/avatar_role_pm.png';
+
+const STATUS_BAR_STYLE: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 8,
+  padding: '4px 12px',
+  fontSize: 12,
+  lineHeight: '18px',
+  borderBottom: '1px solid var(--border-color, rgba(127, 127, 127, 0.2))',
+};
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -52,6 +63,17 @@ const ChatPanelInner: React.FC<ChatPanelProps> = ({
   onActionClick,
 }) => {
   const { flows, default_flow_id } = useConfigStore();
+  // C01/C02 visibility: stage progress, failed event bindings and the number
+  // of early messages dropped from the persisted transcript were all silent
+  // before. Surface them in the chat header instead of swallowing them.
+  const omittedCount = useAgentStore(s => s.omittedCount);
+  const progress = useAgentStore(s => s.progress);
+  const failedEvents = useAgentStore(s => s.eventHealth.failed);
+  const clearEventFailures = useAgentStore(s => s.clearEventFailures);
+  const executionScope = useAgentStore(s => s.executionScope);
+  const clearExecutionBusy = useAgentStore(s => s.clearExecutionBusy);
+  const currentIterationId = useProjectStore(s => s.currentIteration?.id);
+
   const stageDisplayName = useMemo(() => {
     if (!currentStage) return null;
     if (default_flow_id && flows[default_flow_id]) {
@@ -132,6 +154,55 @@ const ChatPanelInner: React.FC<ChatPanelProps> = ({
           </>
         )}
       </div>
+
+      {/* C01/C02 状态可见性条：阶段进度、事件投递失败、历史裁剪告知。
+          这三类信息此前只在日志里，用户在界面上完全无从得知。 */}
+      {executionScope.busy && (
+        <div style={{ ...STATUS_BAR_STYLE, background: 'var(--warning-light, rgba(250, 173, 20, 0.12))', color: 'var(--warning, #d48806)' }}>
+          <span>
+            迭代 {executionScope.busy.busyIterationId ?? '?'} 正在执行（{executionScope.busy.holder ?? 'pipeline'}），
+            本次对 {executionScope.busy.requestedIterationId ?? '当前迭代'} 的启动未生效。状态未改变，等它结束后重新点击开始即可。
+          </span>
+          <button
+            type="button"
+            onClick={clearExecutionBusy}
+            style={{ marginLeft: 'auto', border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 }}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+      {executionScope.activeIterationId && executionScope.activeIterationId !== currentIterationId && (
+        <div style={{ ...STATUS_BAR_STYLE, color: 'var(--text-muted, #888)' }}>
+          迭代 {executionScope.activeIterationId} 正在后台执行；当前面板的消息与进度不会被它改写。
+        </div>
+      )}
+      {progress && (
+        <div style={{ ...STATUS_BAR_STYLE, color: 'var(--text-muted, #888)' }}>
+          <span>阶段进度 {progress.current}/{progress.total}</span>
+          {(progress.stageLabel || progress.stageId) && (
+            <span>· {progress.stageLabel || progress.stageId}</span>
+          )}
+          {progress.message && <span>· {progress.message}</span>}
+        </div>
+      )}
+      {failedEvents.length > 0 && (
+        <div style={{ ...STATUS_BAR_STYLE, background: 'var(--warning-light, rgba(250, 173, 20, 0.12))', color: 'var(--warning, #d48806)' }}>
+          <span>⚠ {failedEvents.length} 个事件订阅失败：{failedEvents.join(', ')}，请刷新页面重试</span>
+          <button
+            type="button"
+            onClick={clearEventFailures}
+            style={{ marginLeft: 'auto', border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 }}
+          >
+            忽略
+          </button>
+        </div>
+      )}
+      {omittedCount > 0 && (
+        <div style={{ ...STATUS_BAR_STYLE, color: 'var(--text-muted, #888)' }}>
+          已省略 {omittedCount} 条早期消息（聊天记录最多保留 2000 条）；完整上下文见 artifacts/ 产物与会话 transcript
+        </div>
+      )}
 
       {/* Processing Indicator (hidden when a confirmation dialog is pending,
           so the user clearly sees the Input Required block instead of the

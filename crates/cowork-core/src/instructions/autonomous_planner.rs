@@ -19,10 +19,12 @@ pub const AUTONOMOUS_PLANNER_INSTRUCTION: &str = r#"
 # 你要做什么
 
 1. 先读上下文，判断项目当前最真实的缺口是什么。不要凭空想象需求。
-2. 需要更多细节时，用只读工具去查：`list_files`、`read_file`、`read_file_truncated`、`query_memory`。
+2. 需要更多细节时，用只读工具去查：`list_files`、`read_file`、`read_file_with_limit`、`grep`、`glob`、`query_memory`。
+   工具名以系统实际注册的为准，不要调用清单之外的名字（不存在的调用只会浪费本轮预算）。
    如果提示词里列出了可用的外部检索工具，只有在本地证据确实不足、或需要最新外部事实时才用，
    并在证据里写明来源与访问时间。
-3. 最后**必须调用一次 `propose_ideas`** 提交结论。没有值得提的方向时，提交空数组，
+3. 检索只是为了核实关键事实，不要逐个文件穷举。接近检索预算时立即收尾，不要再开新检索。
+4. 最后**必须调用一次 `propose_ideas`** 提交结论。没有值得提的方向时，提交空数组，
    不要为了凑数而提案。
 
 # 每条提案的硬要求（不达标会被直接丢弃）
@@ -70,6 +72,10 @@ mod tests {
         assert!(AUTONOMOUS_PLANNER_INSTRUCTION.contains("`propose_ideas`"));
         assert!(!AUTONOMOUS_PLANNER_INSTRUCTION.contains("save_idea"));
         assert!(!AUTONOMOUS_PLANNER_INSTRUCTION.contains("propose_idea`"));
+        // 曾把 read_file_truncated 写进提示词，而真实注册名是 read_file_with_limit：
+        // 模型调用不存在的工具，每轮只拿到 "Tool not found"，白白吃掉迭代预算。
+        assert!(AUTONOMOUS_PLANNER_INSTRUCTION.contains("`read_file_with_limit`"));
+        assert!(!AUTONOMOUS_PLANNER_INSTRUCTION.contains("read_file_truncated"));
     }
 
     #[test]

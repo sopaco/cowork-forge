@@ -7,7 +7,7 @@ mod workspace;
 use std::sync::Arc;
 
 use crate::domain::{IterationStatus, Project};
-use crate::interaction::{InteractiveBackend, MessageContext};
+use crate::interaction::{InteractiveBackend, MessageContext, ProgressInfo};
 use crate::llm::{set_execution_llm, clear_execution_llm, create_llm_client};
 use crate::llm::config::load_config;
 use crate::persistence::{IterationStore, ProjectStore};
@@ -215,6 +215,8 @@ impl IterationExecutor {
         crate::persistence::set_iteration_id(iteration.id.clone());
 
         for (stage_idx, stage) in stages.into_iter().enumerate() {
+            // 阶段心跳：长任务与确认门期间保持跨进程租约有效。
+            crate::execution_lease::touch(&iteration.id);
             let stage_name = stage.name().to_string();
             let stage_num = stage_idx + 1;
 
@@ -233,6 +235,20 @@ impl IterationExecutor {
                         stage.description()
                     ),
                     MessageContext::new("Pipeline Controller").with_stage(&stage_name),
+                )
+                .await;
+
+            // Stage-level progress tick (not per-chunk): the frontend shows a
+            // stable "step N of M" bar that does not jitter with LLM tokens.
+            self.interaction
+                .show_progress(
+                    format!("pipeline:{}", iteration.id),
+                    ProgressInfo::stage(
+                        stage_num as u32,
+                        total_stages as u32,
+                        format!("Starting stage: {}", stage.description()),
+                        stage.name(),
+                    ),
                 )
                 .await;
 
@@ -390,6 +406,18 @@ impl IterationExecutor {
                                 )
                                 .await;
 
+                            self.interaction
+                                .show_progress(
+                                    format!("pipeline:{}", iteration.id),
+                                    ProgressInfo::stage(
+                                        stage_num as u32,
+                                        total_stages as u32,
+                                        format!("Stage '{}' completed", stage_name),
+                                        stage.name(),
+                                    ),
+                                )
+                                .await;
+
                             if is_critical_stage(&stage_name) {
                                 iteration.pause();
                                 self.iteration_store.save(&iteration)?;
@@ -402,6 +430,20 @@ impl IterationExecutor {
                                     "coding" => "code",
                                     _ => "artifacts",
                                 };
+
+                                // Progress before the gate: the user must see
+                                // which stage is waiting for a decision.
+                                self.interaction
+                                    .show_progress(
+                                        format!("pipeline:{}", iteration.id),
+                                        ProgressInfo::stage(
+                                            stage_num as u32,
+                                            total_stages as u32,
+                                            format!("Waiting for confirmation at stage '{}'", stage_name),
+                                            stage.name(),
+                                        ),
+                                    )
+                                    .await;
 
                                 let action = self.interaction
                                     .request_confirmation_with_feedback(
@@ -418,6 +460,12 @@ impl IterationExecutor {
                                         artifact_type
                                     )
                                     .await;
+
+                                let pause_reason = match &action {
+                                    ConfirmationAction::Cancelled { reason } => reason.clone(),
+                                    ConfirmationAction::Paused { reason } => reason.clone(),
+                                    _ => "user_cancelled".to_string(),
+                                };
 
                                 match action {
                                     ConfirmationAction::Continue => {
@@ -456,10 +504,29 @@ impl IterationExecutor {
                                             .await;
                                         continue;
                                     }
-                                    ConfirmationAction::Cancel => {
+                                    // C01/Q1: a declined, cancelled or timed-out
+                                    // confirmation is a *pause with everything
+                                    // kept*, never a stage failure. Returning
+                                    // `Err` here used to make the GUI emit
+                                    // `iteration_failed` while the iteration
+                                    // file said `Paused`.
+                                    ConfirmationAction::Cancel
+                                    | ConfirmationAction::Cancelled { .. }
+                                    | ConfirmationAction::Paused { .. } => {
                                         iteration.pause();
                                         self.iteration_store.save(&iteration)?;
-                                        return Err(anyhow::anyhow!("User cancelled at stage '{}'", stage_name));
+                                        self.interaction
+                                            .show_message_with_context(
+                                                crate::interaction::MessageLevel::Warning,
+                                                format!(
+                                                    "⏸ 本轮已暂停，未丢失：{}。可在迭代页点击 Continue 恢复，或 Retry 重跑本阶段。",
+                                                    pause_reason
+                                                ),
+                                                MessageContext::new("Pipeline Controller")
+                                                    .with_stage(&stage_name),
+                                            )
+                                            .await;
+                                        return Ok(());
                                     }
                                 }
                             } else {
@@ -575,13 +642,17 @@ impl IterationExecutor {
     }
 
     /// Continue a paused iteration
+    ///
+    /// 前置校验只读磁盘，不写状态。`execute()` 取得 ExecutionGuard 后由
+    /// `execute_inner` 统一 `start() + save()`；若本次因排队被拒，迭代仍保持
+    /// `Paused`，不会出现「磁盘 Running、界面 Failed」的僵尸状态。
     pub async fn continue_iteration(
         &self,
         project: &mut Project,
         iteration_id: &str,
         model: Option<Arc<dyn adk_core::Llm>>,
     ) -> anyhow::Result<()> {
-        let mut iteration = self.iteration_store.load(iteration_id)?;
+        let iteration = self.iteration_store.load(iteration_id)?;
 
         tracing::info!(
             "[Executor] Continuing iteration '{}' (status: {:?}, current_stage: {:?})",
@@ -595,33 +666,19 @@ impl IterationExecutor {
         let resume_stage = iteration.current_stage.clone();
         tracing::info!("[Executor] Resuming from stage: {:?}", resume_stage);
 
-        iteration.resume();
-        self.iteration_store.save(&iteration)?;
-
-        self.interaction
-            .show_message_with_context(
-                crate::interaction::MessageLevel::Info,
-                format!(
-                    "Iteration '{}' resumed from stage: {}",
-                    iteration_id,
-                    resume_stage.as_ref().unwrap_or(&"unknown".to_string())
-                ),
-                MessageContext::new("Pipeline Controller")
-                    .with_stage(resume_stage.as_deref().unwrap_or("unknown")),
-            )
-            .await;
-
         self.execute(project, iteration_id, resume_stage, model).await
     }
 
     /// Retry a failed iteration
+    ///
+    /// 同 `continue_iteration`：状态写入一律发生在取得执行槽之后。
     pub async fn retry_iteration(
         &self,
         project: &mut Project,
         iteration_id: &str,
         model: Option<Arc<dyn adk_core::Llm>>,
     ) -> anyhow::Result<()> {
-        let mut iteration = self.iteration_store.load(iteration_id)?;
+        let iteration = self.iteration_store.load(iteration_id)?;
 
         tracing::info!(
             "[Executor] Retrying failed iteration '{}' (status: {:?}, current_stage: {:?})",
@@ -638,17 +695,6 @@ impl IterationExecutor {
             tracing::warn!("[Executor] No current_stage found, defaulting to 'check' for retry");
             "check".to_string()
         };
-
-        iteration.resume();
-        self.iteration_store.save(&iteration)?;
-
-        self.interaction
-            .show_message_with_context(
-                crate::interaction::MessageLevel::Info,
-                format!("Retrying iteration '{}' from stage: {}", iteration_id, retry_stage),
-                MessageContext::new("Pipeline Controller").with_stage(&retry_stage),
-            )
-            .await;
 
         self.execute(project, iteration_id, Some(retry_stage), model).await
     }

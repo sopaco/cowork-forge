@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cowork_core::autonomy::{AutonomyController, CycleProgressSink, CycleSnapshot, CycleStep, CycleTrigger};
-use tauri::Emitter;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tauri::async_runtime::JoinHandle;
+
+use crate::emit_checked;
 
 /// 触发来源的编码（存进 AtomicU8）。
 const TRIGGER_NONE: u8 = 0;
@@ -81,7 +82,14 @@ impl AutonomyHost {
         paused.store(false, Ordering::SeqCst);
         let app_handle = inner.app_handle.clone();
         let pending_trigger = Arc::clone(&self.pending_trigger);
-        let join_handle = tokio::spawn(run_loop(stop_rx, paused, app_handle, pending_trigger));
+        // 不要改回 `tokio::spawn`：start() 也由 Tauri 的 setup 同步闭包调用，
+        // 那里在 macOS 上由 tao 的 applicationDidFinishLaunching（extern "C"）
+        // 驱动，不处于任何 Tokio runtime 上下文，裸 spawn 会 panic "there is no
+        // reactor running"，且 panic 无法穿过该 FFI 边界 unwind，直接 abort 进程。
+        // tauri::async_runtime::spawn 内部先 `runtime.enter()` 再 spawn，
+        // 调用方无需处于 runtime 上下文。
+        let join_handle =
+            tauri::async_runtime::spawn(run_loop(stop_rx, paused, app_handle, pending_trigger));
         inner.stop_tx = Some(stop_tx);
         inner.join_handle = Some(join_handle);
         Ok(())
@@ -152,7 +160,8 @@ struct TauriCycleSink {
 
 impl CycleProgressSink for TauriCycleSink {
     fn on_step(&self, cycle_id: &str, step: &CycleStep) {
-        let _ = self.app_handle.emit(
+        emit_checked(
+            &self.app_handle,
             "autonomy_cycle_step",
             serde_json::json!({
                 "cycle_id": cycle_id,
@@ -162,7 +171,8 @@ impl CycleProgressSink for TauriCycleSink {
     }
 
     fn on_snapshot(&self, snapshot: &CycleSnapshot) {
-        let _ = self.app_handle.emit(
+        emit_checked(
+            &self.app_handle,
             "autonomy_cycle_snapshot",
             serde_json::json!({ "snapshot": snapshot }),
         );
@@ -264,7 +274,8 @@ async fn run_cycle_with_trigger(app_handle: tauri::AppHandle, trigger: CycleTrig
 
     match controller.run_cycle(trigger, model, &sink).await {
         Ok(report) => {
-            let _ = app_handle.emit(
+            emit_checked(
+                &app_handle,
                 "autonomy_cycle_report",
                 serde_json::json!({
                     "report": report,
@@ -280,6 +291,29 @@ async fn run_cycle_with_trigger(app_handle: tauri::AppHandle, trigger: CycleTrig
     // 无论成功、失败还是超时，都把状态推给前端：
     // 后端已经收敛到 Idle，界面不能还停在"正在调研"。
     if let Ok(state) = controller.status() {
-        let _ = app_handle.emit("autonomy_state_changed", state);
+        emit_checked(&app_handle, "autonomy_state_changed", state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GUI 的 setup 同步闭包不处于 Tokio runtime 上下文，并跑在 tao 的
+    /// `applicationDidFinishLaunching`（extern "C"）回调里。start() 一旦
+    /// 依赖调用方的 runtime 上下文，panic 就无法 unwind、会直接 abort 进程。
+    /// 这个测试锁住「无 runtime 上下文也能启动」这一约束。
+    #[test]
+    fn start_does_not_require_a_tokio_runtime_context() {
+        let host = AutonomyHost::new();
+        assert!(!host.is_running());
+
+        host.start()
+            .expect("start must work outside a Tokio runtime");
+        assert!(host.is_running());
+
+        tauri::async_runtime::block_on(host.stop())
+            .expect("stop should join the loop cleanly");
+        assert!(!host.is_running());
     }
 }

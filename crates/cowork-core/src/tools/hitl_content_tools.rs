@@ -68,6 +68,57 @@ mod tests {
             .expect("request_input must succeed");
         assert!(matches!(response, InputResponse::Text(_)));
     }
+
+    // --- C01-09: bounded HITL content preview ------------------------------
+
+    #[test]
+    fn preview_content_marks_lines_omitted_beyond_cap() {
+        let content = (1..=250)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview = preview_content(&content, 200);
+
+        assert!(preview.contains("line-1"), "first line must be visible");
+        assert!(preview.contains("line-200"), "line 200 must be visible");
+        assert!(!preview.contains("line-201"), "line 201 must be dropped");
+        assert!(
+            preview.contains("已省略 50 行，共 250 行"),
+            "omission must be stated with an exact count, got: {preview}"
+        );
+    }
+
+    #[test]
+    fn preview_content_keeps_short_content_verbatim() {
+        let content = "alpha\nbeta\ngamma";
+        let preview = preview_content(content, 200);
+        assert_eq!(preview, content);
+        assert!(!preview.contains("已省略"));
+    }
+}
+
+/// Build a bounded preview of the content shown at a HITL review gate.
+///
+/// The old 15-line cap silently hid almost all of a real artifact, so the
+/// reviewer was effectively approving something they could not read. Show up
+/// to `max_lines` lines and always state how much was omitted, so the user
+/// knows to open the artifact itself when the preview is truncated.
+///
+/// This is purely presentational: the response-handling semantics below
+/// (pass / edit / feedback / cancel) are intentionally left untouched.
+fn preview_content(content: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let shown: Vec<&str> = lines.iter().take(max_lines).copied().collect();
+    let mut text = shown.join("\n");
+    if total > max_lines {
+        text.push_str(&format!(
+            "\n…[已省略 {} 行，共 {} 行；完整内容见 artifacts/ 下对应产物]",
+            total - max_lines,
+            total
+        ));
+    }
+    text
 }
 
 /// review_and_edit_content
@@ -113,7 +164,7 @@ impl Tool for ReviewAndEditContentTool {
             format!("\n📝 {}\n{}\n---\n{}",
                 title,
                 "─".repeat(40),
-                content.lines().take(15).collect::<Vec<_>>().join("\n")
+                preview_content(content, 200)
             )
         ).await;
 
@@ -220,7 +271,7 @@ impl Tool for ReviewWithFeedbackContentTool {
             format!("\n📝 {}\n{}\n---\n{}",
                 title,
                 "─".repeat(40),
-                content.lines().take(15).collect::<Vec<_>>().join("\n")
+                preview_content(content, 200)
             )
         ).await;
 

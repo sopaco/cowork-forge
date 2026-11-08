@@ -60,6 +60,12 @@ pub struct StageSession {
     /// they need a `Session` to satisfy the context trait, but nothing should
     /// be written to disk for them.
     persistent: bool,
+    /// Middle turns dropped from the LLM-visible window (high-water mark).
+    omitted_view: std::sync::atomic::AtomicUsize,
+    /// Middle turns dropped from the on-disk transcript (high-water mark).
+    omitted_persisted: std::sync::atomic::AtomicUsize,
+    /// Model turns whose text was cut at `MAX_PERSISTED_CHARS`.
+    truncated_chars: std::sync::atomic::AtomicUsize,
 }
 
 impl StageSession {
@@ -99,6 +105,9 @@ impl StageSession {
             messages: Mutex::new(messages),
             path,
             persistent: true,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -116,6 +125,9 @@ impl StageSession {
             messages: Mutex::new(Vec::new()),
             path: PathBuf::new(),
             persistent: false,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -170,7 +182,31 @@ impl StageSession {
         if trimmed.is_empty() {
             return;
         }
+        if trimmed.chars().count() > MAX_PERSISTED_CHARS {
+            self.truncated_chars
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.push_model_message(truncate_chars(trimmed, MAX_PERSISTED_CHARS));
+    }
+
+    /// A human-readable summary of what this stage's context has dropped.
+    ///
+    /// Returns `None` when nothing was dropped, so callers do not emit a noisy
+    /// "everything is fine" notice on every turn.
+    pub fn context_notice(&self) -> Option<String> {
+        use std::sync::atomic::Ordering;
+
+        let omitted_view = self.omitted_view.load(Ordering::Relaxed);
+        let omitted_persisted = self.omitted_persisted.load(Ordering::Relaxed);
+        let truncated_chars = self.truncated_chars.load(Ordering::Relaxed);
+        if omitted_view == 0 && omitted_persisted == 0 && truncated_chars == 0 {
+            return None;
+        }
+        let omitted = omitted_view.max(omitted_persisted);
+        Some(format!(
+            "已省略 {} 条中间会话 / {} 条超长内容被截断；早期决策与约束请以会话首条与 artifacts/ 下的产物为准",
+            omitted, truncated_chars
+        ))
     }
 
     /// Record what the agent *did* when it produced no prose of its own.
@@ -205,6 +241,12 @@ impl StageSession {
         if !self.persistent {
             return;
         }
+        // High-water mark, not a cumulative sum: `persist` runs on every turn
+        // with the full in-memory history, so adding each time would inflate
+        // the count reported to the user.
+        let omitted = messages.len().saturating_sub(MAX_PERSISTED_MESSAGES);
+        self.omitted_persisted
+            .fetch_max(omitted, std::sync::atomic::Ordering::Relaxed);
         let trimmed = trim_for_storage(messages);
         if let Err(e) = write_messages(&self.path, &trimmed) {
             tracing::warn!(
@@ -234,7 +276,11 @@ impl Session for StageSession {
     }
 
     fn conversation_history(&self) -> Vec<Content> {
-        truncate_for_view(&self.lock())
+        let messages = self.lock();
+        let omitted = messages.len().saturating_sub(MAX_HISTORY_MESSAGES);
+        self.omitted_view
+            .fetch_max(omitted, std::sync::atomic::Ordering::Relaxed);
+        truncate_for_view(&messages)
     }
 
     fn append_to_history(&self, content: Content) {
@@ -394,6 +440,9 @@ mod tests {
             messages: Mutex::new(vec![content("user", "first")]),
             path: PathBuf::from("/tmp/never-written.jsonl"),
             persistent: false,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         };
 
         session.begin_user_turn(content("user", "second"));
@@ -413,6 +462,9 @@ mod tests {
             messages: Mutex::new(vec![content("user", "do the thing")]),
             path: PathBuf::from("/tmp/never-written.jsonl"),
             persistent: false,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         };
 
         session.record_model_turn("done");
@@ -437,6 +489,9 @@ mod tests {
             messages: Mutex::new(vec![content("user", "hi")]),
             path: PathBuf::from("/tmp/never-written.jsonl"),
             persistent: false,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         };
 
         session.record_model_turn("   ");
@@ -487,6 +542,9 @@ mod tests {
             messages: Mutex::new(Vec::new()),
             path: path.clone(),
             persistent: true,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         };
         session.begin_user_turn(content("user", "write the prd"));
         session.record_model_turn("here it is");
@@ -519,6 +577,9 @@ mod tests {
             messages: Mutex::new(Vec::new()),
             path: path.clone(),
             persistent: true,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
         };
 
         session.begin_user_turn(content("user", "write the prd"));
@@ -532,6 +593,46 @@ mod tests {
         assert!(
             load_messages(&path).unwrap().is_empty(),
             "a reset must also clear the file, otherwise the next process reads the failure again"
+        );
+    }
+
+    // C02-04/05/08: silent context loss must become an assertable notice.
+    // StageState itself stays memory-only (decision A) and is untouched here.
+    #[test]
+    fn context_notice_is_absent_until_truncation_then_reports_counts() {
+        let msgs = (0..65)
+            .map(|i| content("user", &format!("turn-{i}")))
+            .collect::<Vec<_>>();
+        let session = StageSession {
+            id: "t".into(),
+            app_name: "app".into(),
+            user_id: "u".into(),
+            state: StageState::new(),
+            messages: Mutex::new(msgs),
+            path: PathBuf::from("/tmp/never-written.jsonl"),
+            persistent: false,
+            omitted_view: std::sync::atomic::AtomicUsize::new(0),
+            omitted_persisted: std::sync::atomic::AtomicUsize::new(0),
+            truncated_chars: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        assert!(session.context_notice().is_none(), "nothing dropped yet");
+
+        let history = session.conversation_history();
+        assert_eq!(
+            history.len(),
+            MAX_HISTORY_MESSAGES,
+            "the 60-message view cap must still apply"
+        );
+
+        session.record_model_turn(&"x".repeat(MAX_PERSISTED_CHARS + 1));
+
+        let notice = session.context_notice().expect("notice after truncation");
+        assert!(notice.contains("已省略"), "omission must be stated: {notice}");
+        assert!(notice.contains("5 条"), "65-60=5 omitted turns: {notice}");
+        assert!(
+            notice.contains("1 条超长内容被截断"),
+            "one long turn must be reported: {notice}"
         );
     }
 }

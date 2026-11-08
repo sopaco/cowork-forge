@@ -42,8 +42,19 @@ impl InteractiveBackend for CliBackend {
         println!("{} {}{} {}", level.emoji(), prefix, type_emoji, content);
     }
 
-    async fn send_streaming(&self, content: String, agent_name: &str, is_thinking: bool) {
-        // For CLI, print streaming content directly
+    async fn send_streaming(
+        &self,
+        content: String,
+        agent_name: &str,
+        is_thinking: bool,
+        _is_first: bool,
+        _is_last: bool,
+    ) {
+        // For CLI, print streaming content directly. An empty end-of-turn
+        // signal is a no-op on a terminal.
+        if content.is_empty() {
+            return;
+        }
         let prefix = if is_thinking { "💭" } else { "📝" };
         print!("\r{} [{}] {}", prefix, agent_name, content);
         io::stdout().flush().ok();
@@ -164,7 +175,8 @@ impl InteractiveBackend for CliBackend {
         } else {
             0
         };
-        println!("[{}%] {}: {}/{} - {}", percentage, task_id, progress.current, progress.total, progress.message);
+        let stage = progress.stage_id.as_deref().unwrap_or("-");
+        println!("[{}%] {}: {}/{} - {} (stage: {})", percentage, task_id, progress.current, progress.total, progress.message, stage);
     }
 
     async fn submit_response(&self, _request_id: String, _response: String) -> Result<()> {

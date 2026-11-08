@@ -59,14 +59,13 @@ export const Onboarding: React.FC<OnboardingProps> = ({ visible, onComplete }) =
         },
       });
 
-      const result = await API.config.testConnection();
-      setTestResult(result.success ? 'success' : 'error');
-
-      if (result.success) {
-        showSuccess('连接成功！');
-      } else {
-        showError(result.message);
-      }
+      await API.config.testConnection({
+        api_base_url: config.api_base_url,
+        api_key: config.api_key,
+        model_name: config.model_name,
+      });
+      setTestResult('success');
+      showSuccess('连接成功！');
     } catch (error) {
       setTestResult('error');
       showError(error);

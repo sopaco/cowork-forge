@@ -545,7 +545,7 @@ fn create_tool_from_reference(tool_id: &str, iteration_id: &str) -> Result<Arc<d
         "copy_workspace_to_project" => Arc::new(CopyWorkspaceToProjectTool),
 
         // Flow control tools
-        "exit_loop" => Arc::new(ExitLoopTool::new()),
+        "exit_loop" => Arc::new(NotifiedTool::new(ExitLoopTool::new(), "exit_loop")),
         "goto_stage" => Arc::new(GotoStageTool),
 
         // PM tools (require iteration_id)

@@ -2,6 +2,49 @@
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
+// HITL confirmation / UI persistence contracts
+// ============================================================================
+
+/// How long a confirmation gate stays answerable before it pauses the round.
+pub const INPUT_REQUEST_TIMEOUT_SECS: u64 = 900;
+
+/// A confirmation request that must survive a webview reload.
+///
+/// `status` is a UI/persistence label only (`pending` / `answered` / `timeout`
+/// / `cancelled` / `orphaned` / `dismissed`). The domain `IterationStatus`
+/// enum is intentionally left untouched: on disk a cancelled round is always
+/// `Paused`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PendingInputRecord {
+    pub request_id: String,
+    pub iteration_id: Option<String>,
+    pub stage_name: Option<String>,
+    pub prompt: String,
+    pub options: Vec<cowork_core::interaction::InputOption>,
+    pub created_at: String,
+    pub expires_at: String,
+    pub timeout_seconds: u64,
+    pub timeout_action: String,
+    pub timeout_hint: String,
+    pub recovery_hint: String,
+    pub status: String,
+}
+
+/// Outcome of `submit_input_response`.
+///
+/// `delivered: false` is a normal, non-error outcome: the request was already
+/// answered, timed out, or belongs to a previous process. The caller must keep
+/// the user's text and show `message` instead of silently discarding it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SubmitInputResult {
+    pub delivered: bool,
+    pub status: String,
+    pub message: String,
+}
+
+// ============================================================================
 // Iteration Artifacts
 // ============================================================================
 
@@ -195,4 +238,28 @@ pub struct ProjectRuntimeInfo {
     pub frontend_port: Option<u16>,
     pub backend_port: Option<u16>,
     pub start_command: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // C03-03/12: the 900s timeout and the submit-result field names are
+    // contracts shared with the frontend; a rename silently breaks recovery.
+    #[test]
+    fn confirmation_contracts_are_stable() {
+        assert_eq!(INPUT_REQUEST_TIMEOUT_SECS, 900);
+
+        let value = serde_json::to_value(SubmitInputResult {
+            delivered: false,
+            status: "answered".to_string(),
+            message: "该请求已提交过".to_string(),
+        })
+        .unwrap();
+        let object = value.as_object().unwrap();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["delivered", "message", "status"]);
+        assert_eq!(object["delivered"], serde_json::json!(false));
+    }
 }

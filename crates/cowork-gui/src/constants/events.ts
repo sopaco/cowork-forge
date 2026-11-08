@@ -8,8 +8,11 @@ export const TAURI_EVENTS = {
   ITERATION_STARTED: 'iteration_started',
   ITERATION_CONTINUED: 'iteration_continued',
   ITERATION_RETRYING: 'iteration_retrying',
+  ITERATION_BUSY: 'iteration_busy',
   ITERATION_COMPLETED: 'iteration_completed',
   ITERATION_FAILED: 'iteration_failed',
+  ITERATION_CANCELLED: 'iteration_cancelled',
+  ITERATION_CANCELLING: 'iteration_cancelling',
   
   // Agent events
   AGENT_EVENT: 'agent_event',
@@ -21,6 +24,12 @@ export const TAURI_EVENTS = {
   
   // PM events
   PM_ACTIONS: 'pm_actions',
+  
+  // Pipeline / UI state events
+  PROGRESS: 'progress',
+  CONTEXT_NOTICE: 'context_notice',
+  INPUT_REQUEST_STATE: 'input_request_state',
+  EVENT_DELIVERY_ERROR: 'event_delivery_error',
   
   // Input events
   INPUT_REQUEST: 'input_request',

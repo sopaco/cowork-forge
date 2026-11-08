@@ -4,7 +4,7 @@
 // 零业务逻辑：决策落库、状态迁移、去重都只在 core 里有一份实现。
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, Window};
+use tauri::{Manager, Window};
 
 use cowork_core::autonomy::{
     AutonomyConfig, AutonomyController, AutonomyState, BudgetStatus, CycleProgressSink,
@@ -13,6 +13,7 @@ use cowork_core::autonomy::{
 use cowork_core::domain::idea::{DecisionAction, Idea, IdeaDraft, IdeaRewrite, IdeaSummary};
 
 use crate::commands::AUTONOMY_HOST;
+use crate::emit_checked;
 
 /// `autonomy_get_status` 返回的状态快照。
 #[derive(Debug, Clone, Serialize)]
@@ -75,7 +76,8 @@ struct TauriCycleSink {
 
 impl CycleProgressSink for TauriCycleSink {
     fn on_step(&self, cycle_id: &str, step: &CycleStep) {
-        let _ = self.window.emit(
+        emit_checked(
+            &self.window,
             "autonomy_cycle_step",
             serde_json::json!({
                 "cycle_id": cycle_id,
@@ -85,7 +87,8 @@ impl CycleProgressSink for TauriCycleSink {
     }
 
     fn on_snapshot(&self, snapshot: &CycleSnapshot) {
-        let _ = self.window.emit(
+        emit_checked(
+            &self.window,
             "autonomy_cycle_snapshot",
             serde_json::json!({ "snapshot": snapshot }),
         );
@@ -98,7 +101,7 @@ pub async fn autonomy_start(window: Window) -> Result<AutonomyStatusPayload, Str
     controller.enable().map_err(|e| e.to_string())?;
     AUTONOMY_HOST.start().map_err(|e| e.to_string())?;
     let payload = build_payload(&controller)?;
-    let _ = window.emit("autonomy_state_changed", payload.state.clone());
+    emit_checked(window.app_handle(), "autonomy_state_changed", payload.state.clone());
     Ok(payload)
 }
 
@@ -108,7 +111,7 @@ pub async fn autonomy_stop(window: Window) -> Result<AutonomyStatusPayload, Stri
     controller.stop().map_err(|e| e.to_string())?;
     AUTONOMY_HOST.stop().await.map_err(|e| e.to_string())?;
     let payload = build_payload(&controller)?;
-    let _ = window.emit("autonomy_state_changed", payload.state.clone());
+    emit_checked(window.app_handle(), "autonomy_state_changed", payload.state.clone());
     Ok(payload)
 }
 
@@ -118,7 +121,7 @@ pub async fn autonomy_pause(window: Window) -> Result<AutonomyStatusPayload, Str
     controller.pause().map_err(|e| e.to_string())?;
     AUTONOMY_HOST.pause().map_err(|e| e.to_string())?;
     let payload = build_payload(&controller)?;
-    let _ = window.emit("autonomy_state_changed", payload.state.clone());
+    emit_checked(window.app_handle(), "autonomy_state_changed", payload.state.clone());
     Ok(payload)
 }
 
@@ -128,7 +131,7 @@ pub async fn autonomy_resume(window: Window) -> Result<AutonomyStatusPayload, St
     controller.resume().map_err(|e| e.to_string())?;
     AUTONOMY_HOST.resume().map_err(|e| e.to_string())?;
     let payload = build_payload(&controller)?;
-    let _ = window.emit("autonomy_state_changed", payload.state.clone());
+    emit_checked(window.app_handle(), "autonomy_state_changed", payload.state.clone());
     Ok(payload)
 }
 
@@ -149,7 +152,7 @@ pub async fn autonomy_reset_trip(window: Window) -> Result<AutonomyStatusPayload
     let mut controller = AutonomyController::new().map_err(|e| e.to_string())?;
     controller.reset_trip().map_err(|e| e.to_string())?;
     let payload = build_payload(&controller)?;
-    let _ = window.emit("autonomy_state_changed", payload.state.clone());
+    emit_checked(window.app_handle(), "autonomy_state_changed", payload.state.clone());
     Ok(payload)
 }
 
@@ -162,7 +165,7 @@ pub async fn autonomy_update_config(
     let mut controller = AutonomyController::new().map_err(|e| e.to_string())?;
     controller.update_config(config).map_err(|e| e.to_string())?;
     let payload = build_payload(&controller)?;
-    let _ = window.emit("autonomy_state_changed", payload.state.clone());
+    emit_checked(window.app_handle(), "autonomy_state_changed", payload.state.clone());
     Ok(payload)
 }
 
@@ -188,12 +191,13 @@ pub async fn autonomy_run_cycle(window: Window) -> Result<serde_json::Value, Str
 
     // 先推状态：失败分支也要推，前端靠它结束 loading
     if let Ok(state) = controller.status() {
-        let _ = window.emit("autonomy_state_changed", state);
+        emit_checked(window.app_handle(), "autonomy_state_changed", state);
     }
 
     match outcome {
         Ok(report) => {
-            let _ = window.emit(
+            emit_checked(
+                window.app_handle(),
                 "autonomy_cycle_report",
                 serde_json::json!({
                     "report": report,
@@ -263,9 +267,9 @@ pub async fn autonomy_decide_idea(
 
     // 采纳后创建了迭代：通知前端刷新迭代列表
     if let Some(iteration) = &outcome.iteration {
-        let _ = window.emit("iteration_created", iteration.id.clone());
+        emit_checked(window.app_handle(), "iteration_created", iteration.id.clone());
     }
-    let _ = window.emit("autonomy_ideas_changed", ());
+    emit_checked(window.app_handle(), "autonomy_ideas_changed", ());
 
     Ok(outcome)
 }
@@ -278,7 +282,7 @@ pub async fn autonomy_undo_decision(
 ) -> Result<IdeaSummary, String> {
     let mut controller = AutonomyController::new().map_err(|e| e.to_string())?;
     let idea = controller.undo_decision(&idea_id).map_err(|e| e.to_string())?;
-    let _ = window.emit("autonomy_ideas_changed", ());
+    emit_checked(window.app_handle(), "autonomy_ideas_changed", ());
     Ok(idea.to_summary())
 }
 
@@ -333,7 +337,7 @@ pub async fn autonomy_propose_idea(
 
     let mut controller = AutonomyController::new().map_err(|e| e.to_string())?;
     let idea = controller.propose_user_idea(draft).map_err(|e| e.to_string())?;
-    let _ = window.emit("autonomy_ideas_changed", ());
+    emit_checked(window.app_handle(), "autonomy_ideas_changed", ());
     Ok(idea.to_summary())
 }
 

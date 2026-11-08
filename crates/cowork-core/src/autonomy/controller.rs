@@ -21,6 +21,7 @@ use crate::domain::idea::{
     compute_fingerprint, DecisionAction, Idea, IdeaDecision, IdeaDraft, IdeaRewrite, IdeaSource,
     IdeaStatus, IdeaSummary,
 };
+use crate::agents::PlannerOutcome;
 use crate::domain::{InheritanceMode, Iteration};
 use crate::persistence::idea_store::DecisionLogEntry;
 use crate::persistence::{AutonomyStore, IdeaStore, IterationStore, ProjectStore};
@@ -48,8 +49,10 @@ pub const MAX_ITERATION_CREATE_FAILURES: u32 = 3;
 /// 时间到就收敛成一条 failed 快照并回 Idle，绝不留下永不返回的将来时。
 ///
 /// 取 30 分钟：单请求上限已是 10 分钟，而规划 Agent 一轮里可能发起多次调用
-/// （`max_iterations = max_llm_calls_per_cycle`）。若整轮闸门设得和单请求同一量级，
-/// 慢网关下会出现"明明没挂死却被整轮超时砍断"，反而掩盖真实原因。
+/// （`max_iterations = max_llm_calls_per_cycle + 1`，多出的一轮留给终局提交）。
+/// 若整轮闸门设得和单请求同一量级，慢网关下会出现"明明没挂死却被整轮超时
+/// 砍断"，反而掩盖真实原因。业务预算放宽到 100 轮后，这里仍是防挂死的兜底，
+/// 不是对 100 轮全部跑完的时长承诺。
 pub const CYCLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// 单个工具调用的超时（adk 默认 5 分钟且会重试，对自主调研太长）。
@@ -778,8 +781,9 @@ impl AutonomyController {
         self.state.status = AutonomyStatus::Proposing;
         self.persist()?;
 
-        let prompt = build_planner_prompt(&ctx, external_allowed);
-        // 预算在这里变成**真闸门**：迭代上限 = LLM 调用上限，
+        let prompt = build_planner_prompt(&ctx, external_allowed, budget.llm_limit());
+        // 预算在这里变成**真闸门**：llm_limit 是探索回合上限，Agent 侧另留
+        // 1 轮给 propose_ideas（adk 超限是硬错误、没有收尾回合）；
         // 外部检索次数超限直接掐断本轮，工具超时防止某个 MCP 卡死拖垮整轮
         // （adk 默认单工具 5 分钟且带重试）。
         let outcome = match crate::agents::run_autonomous_planner_bounded(
@@ -794,12 +798,13 @@ impl AutonomyController {
         .await
         {
             Ok(outcome) => outcome,
-            Err(e) => {
-                return self.fail_cycle(
+            Err(failure) => {
+                return self.fail_cycle_with_diagnostics(
                     cycle_id,
                     trigger,
-                    format!("生成提案失败：{}", e),
+                    format!("生成提案失败：{}", failure),
                     progress,
+                    Some(&failure.outcome),
                 );
             }
         };
@@ -969,10 +974,35 @@ impl AutonomyController {
         reason: String,
         progress: &dyn CycleProgressSink,
     ) -> anyhow::Result<CycleReport> {
+        self.fail_cycle_with_diagnostics(cycle_id, trigger, reason, progress, None)
+    }
+
+    /// 失败收敛的实现。`outcome` 存在时把规划 Agent 的现场写进快照：
+    /// 调用过的工具、模型文本、真实回合数、是否提交过提案。
+    /// 以前这些全被丢掉，失败轮在磁盘上看起来像"什么都没发生"。
+    fn fail_cycle_with_diagnostics(
+        &mut self,
+        cycle_id: &str,
+        trigger: CycleTrigger,
+        reason: String,
+        progress: &dyn CycleProgressSink,
+        outcome: Option<&PlannerOutcome>,
+    ) -> anyhow::Result<CycleReport> {
         let mut snapshot = CycleSnapshot::new(cycle_id.to_string(), trigger, String::new());
-        // 保留已经跑过的步骤，让"卡在哪一步"可追溯
+        // 保留已经跑过的步骤与本轮真实开始时间，让"卡在哪一步/耗时多久"可追溯
         if let Some(active) = self.state.active_cycle.as_ref() {
             snapshot.steps = active.steps.clone();
+            snapshot.started_at = active.started_at;
+        }
+        if let Some(outcome) = outcome {
+            snapshot.called_tools = outcome.called_tools.clone();
+            snapshot.propose_called = outcome.propose_called;
+            // 与成功路径同一口径：一次收尾回合 + 每个发起工具调用的回合
+            snapshot.llm_calls = 1u32.saturating_add(outcome.tool_rounds);
+            snapshot.mcp_calls = outcome.external_calls;
+            if !outcome.text.trim().is_empty() {
+                snapshot.planner_note = Some(truncate(&outcome.text, 4000));
+            }
         }
         if let Some(running) = snapshot
             .steps
@@ -1228,7 +1258,11 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// 组装规划 Agent 的 prompt。
-fn build_planner_prompt(ctx: &super::research::ResearchContext, external_allowed: bool) -> String {
+fn build_planner_prompt(
+    ctx: &super::research::ResearchContext,
+    external_allowed: bool,
+    llm_budget: u32,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str("这是一次自主调研。请基于下面的调研上下文判断项目当前最真实的缺口，并提交提案。\n\n");
     prompt.push_str(&ctx.to_prompt());
@@ -1241,7 +1275,14 @@ fn build_planner_prompt(ctx: &super::research::ResearchContext, external_allowed
     } else {
         prompt.push_str("本轮只用本地证据，不要发起外部检索。\n");
     }
-    prompt.push_str("\n完成后必须调用一次 propose_ideas 提交结论。");
+    // 预算写进 prompt 是软约束：模型仍可能用满，但至少知道什么时候该收尾。
+    // 硬约束在 Agent 侧（额外的终局提交轮），两者不能互相替代。
+    prompt.push_str(&format!(
+        "\n本轮检索预算为 {} 次模型回合。请优先使用上面的调研上下文，只为核实关键事实做少量文件检索；\n\
+         预算接近用尽时不要再开新检索，立即调用一次 `propose_ideas` 提交结论\
+         （没有值得提的方向就提交空数组）。\n",
+        llm_budget
+    ));
     prompt
 }
 
@@ -1896,6 +1937,56 @@ mod tests {
         assert_eq!(cycles[0].outcome, CycleOutcome::Failed);
         let budget = controller.budget_status().expect("budget");
         assert_eq!(budget.daily_cycles_used, 1);
+    }
+
+    /// 失败轮不能再落成一张"什么都没发生"的空快照：
+    /// 模型调过什么、说过什么、跑了几回合，必须能重启后复盘。
+    #[test]
+    fn failure_snapshot_keeps_planner_evidence() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _temp = setup_workspace();
+
+        let mut controller = AutonomyController::new().expect("controller");
+        controller.enable().expect("enable");
+        controller.state.status = AutonomyStatus::Proposing;
+        let active = ActiveCycle::new("cycle-diag", CycleTrigger::Manual);
+        let started_at = active.started_at;
+        controller.state.active_cycle = Some(active);
+
+        let outcome = PlannerOutcome {
+            text: "读到一半被掐断".to_string(),
+            called_tools: vec!["list_files".into(), "read_file".into()],
+            tool_rounds: 2,
+            ..Default::default()
+        };
+        let report = controller
+            .fail_cycle_with_diagnostics(
+                "cycle-diag",
+                CycleTrigger::Manual,
+                "规划 Agent 用满回合仍未提交提案".to_string(),
+                &crate::autonomy::cycle::NoopProgressSink,
+                Some(&outcome),
+            )
+            .expect("fail cycle with diagnostics");
+
+        assert_eq!(report.snapshot.started_at, started_at);
+        assert_eq!(report.snapshot.called_tools, outcome.called_tools);
+        assert_eq!(report.snapshot.llm_calls, 3);
+        assert!(!report.snapshot.propose_called);
+        assert!(
+            report
+                .snapshot
+                .planner_note
+                .as_deref()
+                .expect("planner_note")
+                .contains("读到一半")
+        );
+
+        // 落盘的快照同样带现场，重启后仍可复盘
+        let cycles = controller.list_cycles().expect("cycles");
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].called_tools.len(), 2);
+        assert_eq!(cycles[0].llm_calls, 3);
     }
 
     #[test]

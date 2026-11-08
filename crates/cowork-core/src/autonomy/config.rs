@@ -89,7 +89,7 @@ impl Default for AutonomyConfig {
                 external_mcp: ExternalMcpPolicy::AsNeeded,
             },
             budget: AutonomyBudget {
-                max_llm_calls_per_cycle: 10,
+                max_llm_calls_per_cycle: 100,
                 max_cycles_per_day: 20,
                 max_mcp_calls_per_cycle: 3,
             },
@@ -114,7 +114,7 @@ mod tests {
         assert!(config.research.memory);
         assert!(config.research.feedback);
         assert_eq!(config.research.external_mcp, ExternalMcpPolicy::AsNeeded);
-        assert_eq!(config.budget.max_llm_calls_per_cycle, 10);
+        assert_eq!(config.budget.max_llm_calls_per_cycle, 100);
         assert_eq!(config.budget.max_cycles_per_day, 20);
         assert_eq!(config.budget.max_mcp_calls_per_cycle, 3);
         assert!(!config.auto_create_iteration);

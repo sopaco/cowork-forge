@@ -4,7 +4,7 @@
 // 质量门槛、去重、限量、落库全部由 `AutonomyController::run_cycle` 单点完成，
 // 避免出现"工具写一份、controller 再写一份"的双实现。
 
-use adk_core::{Tool, ToolContext};
+use adk_core::{EventActions, Tool, ToolContext};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -102,14 +102,23 @@ impl Tool for ProposeIdeasTool {
         }))
     }
 
-    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
+    async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
         match parse_proposals(&args) {
-            Ok(drafts) => Ok(json!({
-                "status": "success",
-                "received": drafts.len(),
-                "titles": drafts.iter().map(|d| d.title.clone()).collect::<Vec<_>>(),
-                "message": "提案已收到，将经过质量门槛与去重后发布。"
-            })),
+            Ok(drafts) => {
+                // 提交即终局：adk 2.3.0 在本轮工具结果带 escalate 时结束 Agent 循环
+                // （llm_agent.rs:2494/3536），不再多发一次纯文本收尾回合。
+                // 收尾回合原本要占掉一个 max_iterations 名额，是"预算用满却没提交"
+                // 的放大因素之一。参数不合法时不 escalate，留给模型一次修正机会。
+                let mut actions = EventActions::default();
+                actions.escalate = true;
+                ctx.set_actions(actions);
+                Ok(json!({
+                    "status": "success",
+                    "received": drafts.len(),
+                    "titles": drafts.iter().map(|d| d.title.clone()).collect::<Vec<_>>(),
+                    "message": "提案已收到，将经过质量门槛与去重后发布。"
+                }))
+            }
             Err(message) => Ok(json!({
                 "status": "error",
                 "message": message

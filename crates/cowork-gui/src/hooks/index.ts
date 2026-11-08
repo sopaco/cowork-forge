@@ -12,3 +12,4 @@ export { useProjectsData } from './useProjectsData';
 export { useIterationEvents } from './useIterationEvents';
 export { useProjectEvents } from './useProjectEvents';
 export { useAutonomy } from './useAutonomy';
+export { useAutonomyBootstrap } from './useAutonomyBootstrap';

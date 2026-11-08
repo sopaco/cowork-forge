@@ -8,6 +8,22 @@ use serde_json::Value;
 
 pub mod cli;
 
+/// Errors that an interactive backend can return while waiting for user input.
+///
+/// These are distinct from a stage failure: a timed-out or dropped input
+/// request means "this round cannot proceed right now", not "the work failed".
+/// The pipeline pauses the iteration so it can be resumed later.
+#[derive(Debug, thiserror::Error)]
+pub enum InteractionError {
+    #[error("input request {request_id} timed out after {timeout_seconds}s")]
+    Timeout {
+        request_id: String,
+        timeout_seconds: u64,
+    },
+    #[error("input request {request_id} channel closed")]
+    ChannelClosed { request_id: String },
+}
+
 /// Message level for UI feedback
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum MessageLevel {
@@ -101,6 +117,34 @@ pub struct ProgressInfo {
     pub current: u32,
     pub total: u32,
     pub message: String,
+    /// Stage identifier that produced this progress tick.
+    ///
+    /// `serde(default)` keeps older persisted payloads / hand-built JSON
+    /// deserializable after the field was added.
+    #[serde(default)]
+    pub stage_id: Option<String>,
+    /// Human readable stage label for the progress bar.
+    #[serde(default)]
+    pub stage_label: Option<String>,
+}
+
+impl ProgressInfo {
+    /// Build a stage-level progress tick without hard-coding a stage id.
+    pub fn stage(
+        current: u32,
+        total: u32,
+        message: impl Into<String>,
+        stage_id: impl Into<String>,
+    ) -> Self {
+        let stage_id = stage_id.into();
+        Self {
+            current,
+            total,
+            message: message.into(),
+            stage_label: Some(stage_id.clone()),
+            stage_id: Some(stage_id),
+        }
+    }
 }
 
 /// Interaction backend trait - must be implemented by all UI frontends
@@ -121,8 +165,20 @@ pub trait InteractiveBackend: Send + Sync {
         self.show_message(level, content).await;
     }
 
-    /// Send streaming content (incremental output during agent execution)
-    async fn send_streaming(&self, _content: String, _agent_name: &str, _is_thinking: bool) {
+    /// Send streaming content (incremental output during agent execution).
+    ///
+    /// `is_first` / `is_last` delimit one agent turn. `is_last` may arrive with
+    /// empty content: that is the end-of-turn signal, not a chunk. Backends
+    /// must forward all five fields so the GUI can close the streaming bubble
+    /// (switching Markdown to the full rehype plugin set) and keep turns apart.
+    async fn send_streaming(
+        &self,
+        _content: String,
+        _agent_name: &str,
+        _is_thinking: bool,
+        _is_first: bool,
+        _is_last: bool,
+    ) {
         // Default: no-op, backends can override
     }
 

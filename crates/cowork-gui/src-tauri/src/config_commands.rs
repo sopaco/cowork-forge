@@ -646,7 +646,7 @@ pub async fn open_config_folder() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn test_llm_connection(llm_config: LlmConfig) -> Result<bool, String> {
-    use adk_core::{Content, LlmRequest, Part};
+    use adk_core::{Content, GenerateContentConfig, LlmRequest, Part};
     use cowork_core::llm::create_llm_client;
     use futures::StreamExt;
 
@@ -659,7 +659,14 @@ pub async fn test_llm_connection(llm_config: LlmConfig) -> Result<bool, String> 
         );
     }
 
-    let client = create_llm_client(&llm_config)
+    // 连接测试是探针，不是业务调用：单独设短超时，避免上游不回包时按
+    // TimeoutLlm 的 600s 默认值空转十分钟（HTTP 请求发生在流被消费时，
+    // 真正生效的是 stream_idle_timeout，两者同值）。
+    let mut probe_config = llm_config.clone();
+    if probe_config.request_timeout_secs.is_none() {
+        probe_config.request_timeout_secs = Some(30);
+    }
+    let client = create_llm_client(&probe_config)
         .map_err(|e| format!("Failed to create LLM client: {}", e))?;
 
     let contents = vec![Content {
@@ -672,7 +679,11 @@ pub async fn test_llm_connection(llm_config: LlmConfig) -> Result<bool, String> 
     let test_request = LlmRequest {
         model: llm_config.model_name.clone(),
         contents,
-        config: None,
+        // 限住输出：推理型模型不设上限时会把整段预算花在 thinking 上。
+        config: Some(GenerateContentConfig {
+            max_output_tokens: Some(32),
+            ..Default::default()
+        }),
         tools: Default::default(),
         previous_response_id: None,
     };
@@ -684,14 +695,24 @@ pub async fn test_llm_connection(llm_config: LlmConfig) -> Result<bool, String> 
 
     let mut response_text = String::new();
     while let Some(chunk) = stream.next().await {
-        if let Ok(r) = chunk {
-            if let Some(c) = r.content {
-                for p in c.parts.iter() {
-                    if let Part::Text { text } = p {
-                        response_text.push_str(text);
+        match chunk {
+            Ok(r) => {
+                if let Some(c) = r.content {
+                    for p in c.parts.iter() {
+                        match p {
+                            Part::Text { text } => response_text.push_str(text),
+                            // 推理型模型只回 reasoning_content（ADK 转成 Thinking），
+                            // 同样证明链路已通，不能误判成空响应。
+                            Part::Thinking { thinking, .. } => response_text.push_str(thinking),
+                            _ => {}
+                        }
                     }
                 }
             }
+            // ADK 把 HTTP 错误/超时作为流内 Err 返回。以前 `if let Ok(r) = chunk`
+            // 会静默丢弃，所有失败都退化成 "Empty response from API"；现在原样
+            // 透传，设置页能直接看到 401/404/429/超时的 status 与响应体。
+            Err(e) => return Err(format!("Connection test failed: {}", e)),
         }
     }
 
@@ -1082,6 +1103,7 @@ pub async fn gui_update_mcp_config(mcp_config: McpConfig) -> Result<String, Stri
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn gui_test_tavily_connection(apiKey: String) -> Result<bool, String> {
+    use adk_tool::mcp::McpAuth;
     use adk_tool::McpHttpClientBuilder;
     use std::time::Duration;
 
@@ -1089,18 +1111,26 @@ pub async fn gui_test_tavily_connection(apiKey: String) -> Result<bool, String> 
         return Err("Tavily API key is required".to_string());
     }
 
-    let endpoint = format!("https://mcp.tavily.com/mcp/?tavilyApiKey={}", apiKey);
+    // Tavily accepts `Authorization: Bearer <key>`. Keeping the key out of the
+    // URL prevents transport errors from echoing it into logs and chat history.
+    let endpoint = "https://mcp.tavily.com/mcp/";
 
-    tracing::info!("Testing Tavily MCP connection to: {}", endpoint);
+    tracing::info!("Testing Tavily MCP connection");
 
-    let builder: McpHttpClientBuilder =
-        McpHttpClientBuilder::new(&endpoint).timeout(Duration::from_secs(30));
+    let builder: McpHttpClientBuilder = McpHttpClientBuilder::new(endpoint)
+        .with_auth(McpAuth::bearer(apiKey))
+        .timeout(Duration::from_secs(30));
 
     builder
         .connect()
         .await
         .map(|_| true)
-        .map_err(|e| format!("Failed to connect to Tavily MCP: {}", e))
+        .map_err(|e| {
+            format!(
+                "Failed to connect to Tavily MCP: {}",
+                cowork_core::tools::redact_credentials(&e.to_string())
+            )
+        })
 }
 
 /// Test DeepWiki MCP connection

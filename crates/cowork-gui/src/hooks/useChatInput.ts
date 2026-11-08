@@ -3,6 +3,7 @@ import { App as AntApp } from 'antd';
 import { useAgentStore, useUIStore, useProjectStore } from '../stores';
 import { useShallow } from 'zustand/react/shallow';
 import type { ChatMessage, ThinkingMessage, InputOption } from '../stores';
+import API from '../api';
 
 /**
  * Hook for handling chat input and user interactions
@@ -43,18 +44,23 @@ export function useChatInput() {
 	const handleSendUserMessage = useCallback(
 		async (userInput: string, setUserInput: (input: string) => void) => {
 			if (!userInput.trim()) return;
+			// Q3: "随时插话" is intentionally NOT a capability. Without an open
+			// confirmation gate there is nowhere to deliver the message, so do
+			// not render a phantom "sent" bubble and do not lose the typed text.
+			if (!inputRequest) {
+				message.warning('当前没有待确认请求，消息未发送（文本已保留）。可查看产物，或在迭代页点击 Continue 恢复 / Stop 结束本轮。');
+				return;
+			}
+
 			const msgContent = userInput;
+			const delivered = await submitInput(msgContent, 'text');
+			if (!delivered) return;
+
 			addMessage({
 				type: 'user',
 				content: msgContent,
 				timestamp: new Date().toISOString()
 			} as ChatMessage);
-
-			if (inputRequest) {
-				await submitInput(msgContent, 'text');
-			} else {
-				message.info('Waiting for the agent to request input. Your message was not sent.');
-			}
 			setUserInput('');
 		},
 		[inputRequest, addMessage, submitInput, message]
@@ -66,6 +72,32 @@ export function useChatInput() {
 	const handleSelectOption = useCallback(
 		async (option: InputOption, userInput: string, setUserInput: (input: string) => void) => {
 			if (!inputRequest) return;
+
+			// A timed-out / orphaned gate has no oneshot sender. Its original
+			// "Continue" option (id `yes`, "confirm artifact") used to submit
+			// into that dead channel, which only re-issued the "click Continue"
+			// hint. Route the click to what the hint actually means: resume the
+			// paused iteration from the Iterations page / header action.
+			const isStale = Boolean(inputRequest.status && inputRequest.status !== 'pending');
+			if (option.id === 'recover_round' || (isStale && option.id !== 'view_artifact')) {
+				const projectState = useProjectStore.getState();
+				// 恢复必须落到发出确认门的迭代，而不是当前选中的迭代。
+				const iterationId = inputRequest.iterationId
+					?? projectState.project?.current_iteration_id
+					?? projectState.currentIteration?.id;
+				if (!iterationId) {
+					message.warning('未找到当前迭代，请在 Iterations 页点击 Continue 恢复本轮。');
+					return;
+				}
+				try {
+					await API.iteration.continue(iterationId);
+					setInputRequest(null);
+					message.info('正在恢复本轮，确认门将重新打开。');
+				} catch (error) {
+					message.error('恢复本轮失败：' + error);
+				}
+				return;
+			}
 
 			if (option.id === 'view_artifact' && inputRequest.isArtifactConfirmation) {
 				const artifactTypeToTab: Record<string, string> = {
@@ -98,12 +130,14 @@ export function useChatInput() {
 				return;
 			}
 
+			const delivered = await submitInput(option.id, 'selection');
+			if (!delivered) return;
+
 			addMessage({
 				type: 'user',
 				content: option.label,
 				timestamp: new Date().toISOString()
 			} as ChatMessage);
-			await submitInput(option.id, 'selection');
 
 			// When user confirms with "yes", update iteration status to Running
 			if (option.id === 'yes') {
@@ -121,7 +155,8 @@ export function useChatInput() {
 			triggerCodeRefresh,
 			triggerArtifactsRefresh,
 			setInputRequest,
-			updateCurrentIterationStatus
+			updateCurrentIterationStatus,
+			message
 		]
 	);
 
@@ -132,6 +167,9 @@ export function useChatInput() {
 		async (userInput: string, setUserInput: (input: string) => void, updateCurrentIterationStatus: (status: string) => void) => {
 			if (!inputRequest || !userInput.trim()) return;
 			const feedback = userInput.trim();
+			const delivered = await submitInput(feedback, 'text');
+			if (!delivered) return;
+
 			addMessage({
 				type: 'agent',
 				content: '📝 Feedback received. Regenerating...',
@@ -143,7 +181,6 @@ export function useChatInput() {
 				content: `💬 Feedback:\n${feedback}`,
 				timestamp: new Date().toISOString()
 			} as ChatMessage);
-			await submitInput(feedback, 'text');
 			updateCurrentIterationStatus('Running');
 			setUserInput('');
 		},

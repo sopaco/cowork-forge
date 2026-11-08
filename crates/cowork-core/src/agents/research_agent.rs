@@ -56,6 +56,46 @@ impl PlannerOutcome {
     }
 }
 
+/// 规划 Agent 失败时保留的现场。
+///
+/// 以前错误路径只回一句字符串，`called_tools` / `text` / `tool_rounds`
+/// 全被丢掉；`fail_cycle` 又重建了一份空快照，于是失败轮在磁盘上
+/// 长得像"什么都没发生"，无法复盘。现在两者都随错误一起带出。
+#[derive(Debug)]
+pub struct PlannerFailure {
+    pub reason: String,
+    pub outcome: PlannerOutcome,
+}
+
+impl std::fmt::Display for PlannerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for PlannerFailure {}
+
+/// 函数体内多处 `anyhow::Error` 走 `?`，统一收敛成带空的现场的失败，
+/// 让返回类型保持单一，不必在每个 `?` 处手工包装。
+impl From<anyhow::Error> for PlannerFailure {
+    fn from(err: anyhow::Error) -> Self {
+        Self {
+            reason: err.to_string(),
+            outcome: PlannerOutcome::default(),
+        }
+    }
+}
+
+/// 业务预算（探索回合上限）→ adk 的 `max_iterations`。
+///
+/// adk 2.3.0 在 `iteration > max_iterations` 时直接 `yield Err` 并结束事件流，
+/// **没有收尾回合**（`llm_agent.rs:2672-2677`）；而规划 Agent 必须留一轮
+/// 调用 `propose_ideas`。因此业务预算之外固定多给 1 轮作为终局提交轮，
+/// 让"预算"与"硬上限"不再互相挤占。
+pub fn planner_iteration_limit(llm_budget: u32) -> u32 {
+    llm_budget.saturating_add(1).max(2)
+}
+
 /// 规划 Agent 的内置工具集合。
 ///
 /// 名字一律从工具实例取，**不再手写白名单**：之前 `is_builtin_readonly_tool`
@@ -78,9 +118,12 @@ pub fn planner_builtin_tools(iteration_id: &str) -> Vec<Arc<dyn Tool>> {
 
 /// 构建自主规划 Agent。
 ///
-/// `max_iterations` 与 `tool_timeout` 把 adk 的默认值（100 轮 / 5 分钟且带重试）
-/// 收紧到自主调研能接受的范围：预算里的"每轮最多 N 次 LLM 调用"只有落到
-/// 迭代上限上才是真闸门，否则只是跑完之后的记账。
+/// `max_iterations` 是**业务预算**（可用于探索的模型回合数），不是 adk 的硬上限：
+/// adk 2.3.0 在 `iteration > max_iterations` 时抛错误事件且不留收尾回合，把预算
+/// 直接填进去会让最后一次 `propose_ideas` 被砍掉。这里通过
+/// [`planner_iteration_limit`] 额外预留终局提交轮，预算与硬上限分离。
+///
+/// `tool_timeout` 把 adk 默认的单工具 5 分钟且带重试收紧到自主调研可接受的范围。
 ///
 /// `allow_external` 决定是否把 MCP 工具挂上去。这必须落在**挂载**上而不是
 /// 提示词里：只要工具可见，模型就会去调，白纸黑字的"本轮只用本地证据"
@@ -97,8 +140,8 @@ pub fn create_autonomous_planner_agent(
     let mut builder = LlmAgentBuilder::new(AUTONOMOUS_PLANNER_NAME)
         .instruction(AUTONOMOUS_PLANNER_INSTRUCTION)
         .model(model)
-        // 至少给 1 轮，配置里写成 0 也不能让 Agent 直接空跑
-        .max_iterations(max_iterations.max(1))
+        // 业务预算之外固定预留 1 轮终局提交；配置写成 0 也至少给 2 轮
+        .max_iterations(planner_iteration_limit(max_iterations))
         .tool_timeout(tool_timeout)
         .include_contents(IncludeContents::None);
 
@@ -125,7 +168,7 @@ pub async fn run_autonomous_planner_with_limits(
     iteration_id: String,
     max_iterations: u32,
     tool_timeout: Duration,
-) -> Result<PlannerOutcome> {
+) -> Result<PlannerOutcome, PlannerFailure> {
     run_autonomous_planner_bounded(
         model,
         prompt,
@@ -150,7 +193,7 @@ pub async fn run_autonomous_planner_bounded(
     tool_timeout: Duration,
     max_external_calls: u32,
     allow_external: bool,
-) -> Result<PlannerOutcome> {
+) -> Result<PlannerOutcome, PlannerFailure> {
     use crate::pipeline::stage_executor::{extract_text_from_event, SimpleInvocationContext};
     use crate::pipeline::PipelineContext;
     use futures::StreamExt;
@@ -293,11 +336,34 @@ pub async fn run_autonomous_planner_bounded(
     outcome.external_calls = external_calls;
     outcome.truncated = budget_exceeded;
 
-    // 一条提案都没拿到 + 流里出现过错误 ⇒ 这是失败，不是"没有新发现"
+    // 一条提案都没拿到 + 流里出现过错误 ⇒ 这是失败，不是"没有新发现"。
+    // 失败现场（调用过的工具 / 模型文本 / 回合数）随错误一起带出，
+    // 否则 controller 只能落一张"什么都没发生"的空快照。
     if drafts.is_empty()
         && let Some(err) = stream_error
     {
-        return Err(anyhow::anyhow!("规划 Agent 执行中断：{}", err));
+        let reason = if err.contains("Max iterations") {
+            let tools = if outcome.called_tools.is_empty() {
+                "无".to_string()
+            } else {
+                outcome.called_tools
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            format!(
+                "规划 Agent 用满 {} 个模型回合仍未提交提案（{}）。本轮发起 {} 次工具调用，调用过：{}",
+                planner_iteration_limit(max_iterations),
+                err,
+                outcome.tool_rounds,
+                tools
+            )
+        } else {
+            format!("规划 Agent 执行中断：{}", err)
+        };
+        return Err(PlannerFailure { reason, outcome });
     }
 
     // 只保留最后一次提交（Agent 若重复调用，以最后一次为准）
@@ -377,5 +443,43 @@ mod tests {
         // 压根没提交：这是故障，不能当作"没有新发现"
         let missing = PlannerOutcome::default();
         assert!(!missing.propose_called);
+    }
+
+    #[test]
+    fn iteration_limit_reserves_a_final_turn() {
+        // adk 超限是硬错误、没有收尾回合，业务预算之外必须多给一轮提交
+        assert_eq!(planner_iteration_limit(10), 11);
+        assert_eq!(planner_iteration_limit(100), 101);
+        assert_eq!(planner_iteration_limit(0), 2);
+        assert_eq!(planner_iteration_limit(u32::MAX), u32::MAX);
+    }
+
+    /// 提示词里反引号引用的名字必须是真实注册的工具名。
+    /// 曾写错成 `read_file_truncated`，模型每轮只拿到 "Tool not found"，
+    /// 既浪费迭代预算，又被误算成一次外部检索。
+    #[test]
+    fn instruction_only_mentions_registered_tools() {
+        let names: std::collections::HashSet<String> = planner_builtin_tools("iter-test")
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        // `ideas` 是 propose_ideas 的参数名，不是工具
+        let non_tool_tokens = ["ideas"];
+        for (index, token) in crate::instructions::AUTONOMOUS_PLANNER_INSTRUCTION
+            .split('`')
+            .enumerate()
+        {
+            if index % 2 == 0 || token.trim().is_empty() {
+                continue;
+            }
+            let token = token.trim();
+            if non_tool_tokens.contains(&token) {
+                continue;
+            }
+            assert!(
+                names.contains(token),
+                "提示词引用了未注册的工具 `{token}`；已注册：{names:?}"
+            );
+        }
     }
 }
