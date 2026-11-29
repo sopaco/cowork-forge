@@ -26,6 +26,10 @@
 
 # 👋 What is Cowork Forge?
 
+<!-- yarkr:badges:start -->
+[![Indexed on Yarkr](https://api.yarkr.com/functions/v1/api/api/v1/badges/repos/sopaco/cowork-forge/version.svg)](https://yarkr.com/arks/sopaco/cowork-forge)
+<!-- yarkr:badges:end -->
+
 | Full-Role Agents **COLLABORATION** | A team that works together like **HUMANS** | High-quality product solutions with **ARTIFACTS** |
 | :--- | :--- | :--- |
 |![clarify_flows](./assets/clarify_flows.jpg) | ![clarify_teams_like_human](./assets/clarify_teams_like_human.jpg) | ![Artifact Viewer](./assets/clarify_snapshot_gui.jpg) |
@@ -388,6 +392,40 @@ cargo build --release
 # The CLI binary will be available at:
 # target/release/cowork
 ```
+
+<!-- yarkr:install:start -->
+### Install with Yarkr
+
+This repo is indexed on [Yarkr](https://yarkr.com/arks/sopaco/cowork-forge) as the ark [sopaco/cowork-forge](https://yarkr.com/arks/sopaco/cowork-forge), so its skills install into Claude Code, Codex, Cursor and other agent harnesses with one command.
+
+#### CLI
+
+Install the whole ark, which Yarkr keeps equal to this repo:
+
+```bash
+npx yarkr-cli sync sopaco/cowork-forge
+```
+
+Or add individual skills:
+
+```bash
+npx yarkr-cli add skill:sopaco/cowork-forge/codegraph-skill
+npx yarkr-cli add skill:sopaco/cowork-forge/repomix-context-skill
+npx yarkr-cli add skill:sopaco/cowork-forge/rtk-skill
+```
+
+No Node.js? `curl -fsSL https://yarkr.com/install.sh | sh` (macOS, Linux) or `irm https://yarkr.com/install.ps1 | iex` (Windows PowerShell) installs `yarkr` as a standalone binary; then type `yarkr` in place of `npx yarkr-cli`.
+
+#### MCP
+
+Connect your agent to the ark over MCP:
+
+```bash
+npx yarkr-cli mcp add sopaco/cowork-forge
+```
+
+Or point any MCP client at `https://api.yarkr.com/functions/v1/api/mcp/o/sopaco/cowork-forge`.
+<!-- yarkr:install:end -->
 
 ### Configuration
 
